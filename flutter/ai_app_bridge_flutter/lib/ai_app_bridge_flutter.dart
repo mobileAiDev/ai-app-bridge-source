@@ -12,7 +12,11 @@ import 'package:flutter/rendering.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 
+import 'src/observation_runtime.dart';
 import 'src/ui_observation.dart';
+
+export 'src/observation_runtime.dart'
+    show AiAppBridgeObservationChannels, AiAppBridgeObservationMode;
 
 typedef AiAppBridgeH5Evaluator = FutureOr<Object?> Function(String script);
 typedef AiAppBridgeH5MetadataProvider = FutureOr<Map<String, Object?>>
@@ -135,6 +139,8 @@ class AiAppBridge {
       <String, AiAppBridgeH5Adapter>{};
   String? _activeH5AdapterId;
   final AiAppBridgeUiBurstTracker _uiBurstTracker = AiAppBridgeUiBurstTracker();
+  final AiAppBridgeObservationRuntimeController _observationController =
+      AiAppBridgeObservationRuntimeController();
   final Map<int, int> _pointerDownAtMs = <int, int>{};
   int _lastAnimationSnapshotAtMs = 0;
   bool _snapshotInFlight = false;
@@ -148,6 +154,8 @@ class AiAppBridge {
     bool captureDebugPrint = true,
     bool captureFlutterErrors = true,
     bool captureHttpClient = true,
+    AiAppBridgeObservationMode? observationMode,
+    AiAppBridgeObservationChannels? observationChannels,
   }) {
     if (!kDebugMode) {
       return;
@@ -164,7 +172,13 @@ class AiAppBridge {
       captureFlutterErrors: captureFlutterErrors,
       captureHttpClient: captureHttpClient,
     );
-    _installUiObservation();
+    if (observationMode != null || observationChannels != null) {
+      _applyObservationTransition(_observationController.configure(
+        mode: observationMode ?? _observationController.mode,
+        channels: observationChannels ?? _observationController.channels,
+      ));
+    }
+    _applyObservationTransition(_observationController.onBridgeStarted());
     _semanticsHandle ??= SemanticsBinding.instance.ensureSemantics();
     _channel.setMethodCallHandler(_handleNativeCall);
     _layoutTimer ??= Timer.periodic(const Duration(milliseconds: 1200), (_) {
@@ -174,13 +188,7 @@ class AiAppBridge {
   }
 
   void shutdown() {
-    if (!_uiObservationInstalled) {
-      _enabled = false;
-      return;
-    }
-    SchedulerBinding.instance.removeTimingsCallback(_handleFrameTimings);
-    GestureBinding.instance.pointerRouter
-        .removeGlobalRoute(_handlePointerEvent);
+    _applyObservationTransition(_observationController.onBridgeStopped());
     _uiStableTimer?.cancel();
     _animationSnapshotTimer?.cancel();
     _postTimer?.cancel();
@@ -192,8 +200,57 @@ class AiAppBridge {
     _pointerDownAtMs.clear();
     _semanticsHandle?.dispose();
     _semanticsHandle = null;
-    _uiObservationInstalled = false;
     _enabled = false;
+  }
+
+  /// Configures Flutter UI observation without changing bridge transport state.
+  void configureObservation({
+    required AiAppBridgeObservationMode mode,
+    AiAppBridgeObservationChannels channels =
+        const AiAppBridgeObservationChannels(),
+  }) {
+    if (!kDebugMode) return;
+    _applyObservationTransition(
+      _observationController.configure(mode: mode, channels: channels),
+    );
+  }
+
+  /// Starts Flutter UI observation independently from bridge initialization.
+  void startObservation() {
+    configureObservation(mode: AiAppBridgeObservationMode.on);
+  }
+
+  /// Stops Flutter UI observation without changing bridge transport state.
+  void stopObservation() {
+    configureObservation(
+      mode: AiAppBridgeObservationMode.off,
+      channels: _observationController.channels,
+    );
+  }
+
+  void _applyObservationTransition(
+    AiAppBridgeObservationTransition transition,
+  ) {
+    if (_observationController.isRunning &&
+        _observationController.channels.ui) {
+      _installUiObservation();
+    } else {
+      _uninstallUiObservation();
+    }
+    _syncNativeObservation();
+  }
+
+  void _syncNativeObservation() {
+    final String payload = jsonEncode(<String, Object?>{
+      'enabled': _observationController.isRunning,
+      'requestedMode': _observationController.mode.name,
+      'ui': _observationController.channels.ui,
+    });
+    unawaited(
+      _channel
+          .invokeMethod<Object?>('configureObservation', payload)
+          .catchError((Object _) => null),
+    );
   }
 
   void _installUiObservation() {
@@ -203,8 +260,26 @@ class AiAppBridge {
     _uiObservationInstalled = true;
   }
 
+  void _uninstallUiObservation() {
+    if (!_uiObservationInstalled) return;
+    SchedulerBinding.instance.removeTimingsCallback(_handleFrameTimings);
+    GestureBinding.instance.pointerRouter
+        .removeGlobalRoute(_handlePointerEvent);
+    _uiStableTimer?.cancel();
+    _animationSnapshotTimer?.cancel();
+    _uiStableTimer = null;
+    _animationSnapshotTimer = null;
+    _pointerDownAtMs.clear();
+    _uiBurstTracker.reset();
+    _uiObservationInstalled = false;
+  }
+
   void _handleFrameTimings(List<FrameTiming> timings) {
-    if (!_enabled || timings.isEmpty) return;
+    if (!_observationController.isRunning ||
+        !_observationController.channels.ui ||
+        timings.isEmpty) {
+      return;
+    }
     final int nowMs = DateTime.now().millisecondsSinceEpoch;
     final List<AiAppBridgeUiTransition> transitions =
         _uiBurstTracker.addFrames(nowMs: nowMs, count: timings.length);
@@ -214,7 +289,10 @@ class AiAppBridge {
     }
     _uiStableTimer?.cancel();
     _uiStableTimer = Timer(const Duration(milliseconds: 275), () {
-      if (!_enabled) return;
+      if (!_observationController.isRunning ||
+          !_observationController.channels.ui) {
+        return;
+      }
       final AiAppBridgeUiTransition? stable = _uiBurstTracker.settle(
         DateTime.now().millisecondsSinceEpoch,
       );
@@ -282,7 +360,10 @@ class AiAppBridge {
       Duration(milliseconds: remainingMs),
       () {
         _animationSnapshotTimer = null;
-        if (!_enabled) return;
+        if (!_observationController.isRunning ||
+            !_observationController.channels.ui) {
+          return;
+        }
         _lastAnimationSnapshotAtMs = DateTime.now().millisecondsSinceEpoch;
         unawaited(_postSnapshot());
       },
@@ -290,7 +371,10 @@ class AiAppBridge {
   }
 
   void _handlePointerEvent(PointerEvent event) {
-    if (!_enabled) return;
+    if (!_observationController.isRunning ||
+        !_observationController.channels.ui) {
+      return;
+    }
     final int nowMs = DateTime.now().millisecondsSinceEpoch;
     if (event is PointerDownEvent) {
       _pointerDownAtMs[event.pointer] = nowMs;
@@ -819,7 +903,7 @@ class AiAppBridge {
           sampleWidgetTypes.add(widgetType);
         }
         final _ActionTarget? currentTapTarget =
-            _isTapWidget(widgetType) && bounds != null
+            _isTapWidget(widget) && bounds != null
                 ? _ActionTarget(widgetType: widgetType, bounds: bounds)
                 : tapTarget;
         final _ActionTarget? currentScrollTarget =
@@ -833,7 +917,7 @@ class AiAppBridge {
           textCount += 1;
         }
         final Set<String> actions = <String>{};
-        final Rect? tapBounds = currentTapTarget?.bounds ?? bounds;
+        final Rect? tapBounds = currentTapTarget?.bounds;
         if (tapBounds != null && text.isNotEmpty) {
           actions.add('tap');
         }
@@ -877,60 +961,6 @@ class AiAppBridge {
         }
       }
 
-      void visitInspector(
-        Map<String, Object?> node, {
-        required int depth,
-        _ActionTarget? tapTarget,
-        _ActionTarget? scrollTarget,
-      }) {
-        if (depth > _maxOperableDepth) {
-          return;
-        }
-        if (nodes.length >= _maxOperableNodes) {
-          truncated = true;
-          return;
-        }
-        final Element? element = _elementFromInspectorNode(node);
-        if (element != null && !visited.add(element)) {
-          return;
-        }
-        visitedCount += 1;
-        final Widget? widget = element?.widget;
-        final Rect? bounds = _visibleGlobalBounds(element);
-        _ActionTarget? nextTapTarget = tapTarget;
-        _ActionTarget? nextScrollTarget = scrollTarget;
-        if (widget != null) {
-          collectNode(
-            depth: depth,
-            widget: widget,
-            bounds: bounds,
-            tapTarget: tapTarget,
-            scrollTarget: scrollTarget,
-          );
-          final String widgetType = widget.runtimeType.toString();
-          if (_isTapWidget(widgetType) && bounds != null) {
-            nextTapTarget = _ActionTarget(
-              widgetType: widgetType,
-              bounds: bounds,
-            );
-          }
-          if (_isScrollWidget(widgetType) && bounds != null) {
-            nextScrollTarget = _ActionTarget(
-              widgetType: widgetType,
-              bounds: bounds,
-            );
-          }
-        }
-        for (final Map<String, Object?> child in _inspectorChildren(node)) {
-          visitInspector(
-            child,
-            depth: depth + 1,
-            tapTarget: nextTapTarget,
-            scrollTarget: nextScrollTarget,
-          );
-        }
-      }
-
       void visitElement(
         Element element, {
         required int depth,
@@ -938,6 +968,7 @@ class AiAppBridge {
         _ActionTarget? scrollTarget,
       }) {
         if (depth > _maxOperableDepth) {
+          truncated = true;
           return;
         }
         if (!visited.add(element)) {
@@ -951,9 +982,11 @@ class AiAppBridge {
         visitedCount += 1;
         final Widget widget = element.widget;
         final String widgetType = widget.runtimeType.toString();
-        final Rect? bounds = _visibleGlobalBounds(element);
+        final bool advancesDepth = _advancesOperableDepth(widget);
+        final Rect? bounds =
+            advancesDepth ? _visibleGlobalBounds(element) : null;
         final _ActionTarget? currentTapTarget =
-            _isTapWidget(widgetType) && bounds != null
+            _isTapWidget(widget) && bounds != null
                 ? _ActionTarget(widgetType: widgetType, bounds: bounds)
                 : tapTarget;
         final _ActionTarget? currentScrollTarget =
@@ -968,23 +1001,23 @@ class AiAppBridge {
           tapTarget: tapTarget,
           scrollTarget: scrollTarget,
         );
+        final int childDepth = advancesDepth ? depth + 1 : depth;
 
         _visitElementChildren(element, (Element child) {
           visitElement(
             child,
-            depth: depth + 1,
+            depth: childDepth,
             tapTarget: currentTapTarget,
             scrollTarget: currentScrollTarget,
           );
         });
       }
 
-      final Map<String, Object?>? inspectorRoot = _inspectorRootTree();
-      if (inspectorRoot != null) {
-        visitInspector(inspectorRoot, depth: 0);
-      } else {
-        visitElement(rootElement, depth: 0);
-      }
+      // WidgetInspector's summary tree intentionally filters widgets created
+      // by Flutter and dependency packages. Those filtered widgets can still
+      // be the visible, actionable UI (for example BottomNavigationBar labels),
+      // so it must not be used as the traversal source for the operable tree.
+      visitElement(rootElement, depth: 0);
       return <String, Object?>{
         'ok': true,
         'nodes': nodes,
@@ -1019,62 +1052,7 @@ class AiAppBridge {
   }
 
   void _visitElementChildren(Element element, ElementVisitor visitor) {
-    var hasDiagnosticElementChild = false;
-    for (final DiagnosticsNode child
-        in element.toDiagnosticsNode().getChildren()) {
-      final Object? value = child.value;
-      if (value is Element) {
-        hasDiagnosticElementChild = true;
-        visitor(value);
-      }
-    }
-    if (hasDiagnosticElementChild) {
-      return;
-    }
-    try {
-      element.debugVisitOnstageChildren(visitor);
-    } catch (_) {
-      element.visitChildren(visitor);
-    }
-  }
-
-  Map<String, Object?>? _inspectorRootTree() {
-    try {
-      final String raw = WidgetInspectorService.instance
-          .getRootWidgetSummaryTree('ai_app_bridge_operable');
-      final Object? decoded = jsonDecode(raw);
-      if (decoded is Map) {
-        return decoded.cast<String, Object?>();
-      }
-    } catch (_) {
-      return null;
-    }
-    return null;
-  }
-
-  List<Map<String, Object?>> _inspectorChildren(Map<String, Object?> node) {
-    final Object? children = node['children'];
-    if (children is! List) {
-      return const <Map<String, Object?>>[];
-    }
-    return children
-        .whereType<Map>()
-        .map((Map child) => child.cast<String, Object?>())
-        .toList(growable: false);
-  }
-
-  Element? _elementFromInspectorNode(Map<String, Object?> node) {
-    final Object? valueId = node['valueId'];
-    if (valueId is! String) {
-      return null;
-    }
-    try {
-      // ignore: invalid_use_of_protected_member
-      final Object? object = WidgetInspectorService.instance.toObject(valueId);
-      return object is Element ? object : null;
-    } catch (_) {
-      return null;
-    }
+    element.debugVisitOnstageChildren(visitor);
   }
 
   Future<Map<String, Object?>> _runAction(String body) async {
@@ -1294,25 +1272,10 @@ class AiAppBridge {
 
   OverlayState? _activeOverlayState() {
     final List<OverlayState> overlays = <OverlayState>[];
-    for (final Element element in _inspectorElements()) {
+    for (final Element element in _onstageElements()) {
       if (element is StatefulElement && element.state is OverlayState) {
         overlays.add(element.state as OverlayState);
       }
-    }
-    final Element? rootElement = WidgetsBinding.instance.rootElement;
-    final Set<Element> visited = HashSet<Element>.identity();
-    void walk(Element element) {
-      if (!visited.add(element)) {
-        return;
-      }
-      if (element is StatefulElement && element.state is OverlayState) {
-        overlays.add(element.state as OverlayState);
-      }
-      _visitElementChildren(element, walk);
-    }
-
-    if (rootElement != null) {
-      walk(rootElement);
     }
     return overlays.isEmpty ? null : overlays.last;
   }
@@ -1374,46 +1337,27 @@ class AiAppBridge {
   }
 
   NavigatorState? _rootNavigatorState() {
-    final List<NavigatorState> navigators = <NavigatorState>[];
-    for (final Element element in _inspectorElements()) {
+    NavigatorState? navigator;
+    for (final Element element in _onstageElements()) {
       if (element is StatefulElement && element.state is NavigatorState) {
-        navigators.add(element.state as NavigatorState);
+        navigator = element.state as NavigatorState;
       }
     }
-    if (navigators.isNotEmpty) {
-      return navigators.last;
-    }
-
-    final Element? rootElement = WidgetsBinding.instance.rootElement;
-    if (rootElement == null) {
-      return null;
-    }
-    final Set<Element> visited = HashSet<Element>.identity();
-    NavigatorState? result;
-
-    void walk(Element element) {
-      if (result != null || !visited.add(element)) {
-        return;
-      }
-      if (element is StatefulElement && element.state is NavigatorState) {
-        result = element.state as NavigatorState;
-        return;
-      }
-      _visitElementChildren(element, walk);
-    }
-
-    walk(rootElement);
-    return result;
+    return navigator;
   }
 
   Iterable<ScrollableState> _scrollableStates() sync* {
-    for (final Element element in _inspectorElements()) {
+    final Set<ScrollableState> visited = HashSet<ScrollableState>.identity();
+    for (final Element element in _onstageElements()) {
       if (element is StatefulElement && element.state is ScrollableState) {
-        yield element.state as ScrollableState;
+        final ScrollableState state = element.state as ScrollableState;
+        if (visited.add(state)) {
+          yield state;
+        }
         continue;
       }
       final ScrollableState? scrollable = Scrollable.maybeOf(element);
-      if (scrollable != null) {
+      if (scrollable != null && visited.add(scrollable)) {
         yield scrollable;
       }
     }
@@ -1454,32 +1398,7 @@ class AiAppBridge {
   }
 
   Iterable<_RuntimeTarget> _runtimeTargets() sync* {
-    final List<_RuntimeTarget> inspectorTargets =
-        _runtimeTargetsFromInspector().toList(growable: false);
-    if (inspectorTargets.isNotEmpty) {
-      yield* inspectorTargets;
-      return;
-    }
-
-    final Element? rootElement = WidgetsBinding.instance.rootElement;
-    if (rootElement == null) {
-      return;
-    }
-    final Set<Element> visited = HashSet<Element>.identity();
-
-    Iterable<Element> walk(Element root) sync* {
-      if (!visited.add(root)) {
-        return;
-      }
-      yield root;
-      final List<Element> children = <Element>[];
-      _visitElementChildren(root, children.add);
-      for (final Element child in children) {
-        yield* walk(child);
-      }
-    }
-
-    for (final Element element in walk(rootElement)) {
+    for (final Element element in _onstageElements()) {
       final String text = _widgetText(element.widget);
       if (text.isEmpty) {
         continue;
@@ -1497,47 +1416,32 @@ class AiAppBridge {
     }
   }
 
-  Iterable<_RuntimeTarget> _runtimeTargetsFromInspector() sync* {
-    for (final Element element in _inspectorElements()) {
-      final String text = _widgetText(element.widget);
-      if (text.isEmpty) {
-        continue;
-      }
-      final Rect? bounds = _visibleGlobalBounds(element);
-      if (bounds == null || bounds.isEmpty) {
-        continue;
-      }
-      yield _RuntimeTarget(
-        element: element,
-        widgetType: element.widget.runtimeType.toString(),
-        text: text,
-        bounds: bounds,
-      );
-    }
-  }
-
-  Iterable<Element> _inspectorElements() sync* {
-    final Map<String, Object?>? root = _inspectorRootTree();
+  Iterable<Element> _onstageElements() sync* {
+    final Element? root = WidgetsBinding.instance.rootElement;
     if (root == null) {
       return;
     }
     final Set<Element> visited = HashSet<Element>.identity();
 
-    Iterable<Element> walk(Map<String, Object?> node) sync* {
-      final Element? element = _elementFromInspectorNode(node);
-      if (element != null && visited.add(element)) {
-        yield element;
+    Iterable<Element> walk(Element element, int depth) sync* {
+      if (depth > _maxOperableDepth || !visited.add(element)) {
+        return;
       }
-      for (final Map<String, Object?> child in _inspectorChildren(node)) {
-        yield* walk(child);
+      yield element;
+      final int childDepth =
+          _advancesOperableDepth(element.widget) ? depth + 1 : depth;
+      final List<Element> children = <Element>[];
+      _visitElementChildren(element, children.add);
+      for (final Element child in children) {
+        yield* walk(child, childDepth);
       }
     }
 
-    yield* walk(root);
+    yield* walk(root, 0);
   }
 
   Offset? _firstInputCenter() {
-    for (final Element element in _inspectorElements()) {
+    for (final Element element in _onstageElements()) {
       if (!_isInputWidget(element.widget.runtimeType.toString())) {
         continue;
       }
@@ -1546,30 +1450,7 @@ class AiAppBridge {
         return bounds.center;
       }
     }
-
-    final Element? rootElement = WidgetsBinding.instance.rootElement;
-    if (rootElement == null) {
-      return null;
-    }
-    final Set<Element> visited = HashSet<Element>.identity();
-    Offset? result;
-
-    void walk(Element element) {
-      if (result != null || !visited.add(element)) {
-        return;
-      }
-      if (_isInputWidget(element.widget.runtimeType.toString())) {
-        final Rect? bounds = _visibleGlobalBounds(element);
-        if (bounds != null && !bounds.isEmpty) {
-          result = bounds.center;
-          return;
-        }
-      }
-      _visitElementChildren(element, walk);
-    }
-
-    walk(rootElement);
-    return result;
+    return null;
   }
 
   Future<void> _dispatchTap(Offset position) async {
@@ -1746,23 +1627,74 @@ class AiAppBridge {
       if (context == null) {
         return <String, Object?>{'ok': false, 'error': 'no_root_element'};
       }
-      final PipelineOwner pipelineOwner =
-          RendererBinding.instance.rootPipelineOwner;
-      pipelineOwner.flushSemantics();
-      final SemanticsNode? rootNode =
-          pipelineOwner.semanticsOwner?.rootSemanticsNode;
-      if (rootNode == null) {
+      final RendererBinding binding = RendererBinding.instance;
+      binding.rootPipelineOwner.flushSemantics();
+
+      // rootPipelineOwner is only the root of Flutter's PipelineOwner tree. In
+      // a normal WidgetsBinding app it does not own a RenderView (and therefore
+      // has no SemanticsOwner) itself. The actual semantics roots belong to the
+      // PipelineOwners attached to the binding's RenderViews.
+      final List<MapEntry<Object, SemanticsNode>> roots =
+          <MapEntry<Object, SemanticsNode>>[];
+      for (final RenderView renderView in binding.renderViews) {
+        final SemanticsNode? rootNode =
+            renderView.owner?.semanticsOwner?.rootSemanticsNode;
+        if (rootNode != null) {
+          roots.add(MapEntry<Object, SemanticsNode>(
+            renderView.flutterView.viewId,
+            rootNode,
+          ));
+        }
+      }
+      if (roots.isEmpty) {
         return <String, Object?>{
           'ok': false,
           'error': 'no_root_semantics_node',
           'semanticsEnabled': SemanticsBinding.instance.semanticsEnabled,
+          'renderViewCount': binding.renderViews.length,
         };
       }
       final _NodeCounter counter = _NodeCounter();
+      final List<Object?> serializedRoots = <Object?>[];
+      for (final MapEntry<Object, SemanticsNode> entry in roots) {
+        if (counter.count >= _maxSemanticsNodes) {
+          break;
+        }
+        serializedRoots.add(
+          _semanticsNodeToJson(entry.value, depth: 0, counter: counter),
+        );
+      }
+      final Object root = serializedRoots.length == 1
+          ? serializedRoots.single!
+          : <String, Object?>{
+              'nodeId': -1,
+              'identifier': 'ai_app_bridge_multi_view_root',
+              'label': '',
+              'value': '',
+              'hint': '',
+              'tooltip': '',
+              'role': 'SemanticsRole.none',
+              'actions': const <String>[],
+              'flags': '',
+              'rect': const <String, double>{
+                'left': 0,
+                'top': 0,
+                'right': 0,
+                'bottom': 0,
+                'width': 0,
+                'height': 0,
+              },
+              'platformViewId': null,
+              'children': serializedRoots,
+            };
       return <String, Object?>{
         'ok': true,
-        'root': _semanticsNodeToJson(rootNode, depth: 0, counter: counter),
+        'root': root,
         'nodeCount': counter.count,
+        'viewCount': roots.length,
+        'viewIds': roots
+            .map((MapEntry<Object, SemanticsNode> entry) => entry.key)
+            .toList(growable: false),
       };
     } catch (error) {
       return <String, Object?>{'ok': false, 'error': error.toString()};
@@ -1855,16 +1787,43 @@ class AiAppBridge {
     };
   }
 
-  bool _isTapWidget(String widgetType) {
-    return widgetType == 'GestureDetector' ||
-        widgetType == 'RawGestureDetector' ||
-        widgetType == 'InkWell' ||
-        widgetType == 'InkResponse' ||
-        widgetType.endsWith('Button') ||
-        widgetType == 'ListTile' ||
-        widgetType == 'Tab' ||
-        widgetType == 'BottomNavigationBar' ||
-        widgetType == 'NavigationBar';
+  bool _isTapWidget(Widget widget) {
+    // Scrollable builds a full-viewport RawGestureDetector for drag gestures.
+    // Treating every RawGestureDetector as tappable makes every label in a
+    // scrolling page inherit that viewport as its tap target. Only a raw
+    // detector that actually registers a tap recognizer is a tap scope.
+    if (widget is RawGestureDetector) {
+      return widget.gestures.keys.any(
+        (Type type) => type.toString().contains('TapGestureRecognizer'),
+      );
+    }
+    if (widget is GestureDetector) {
+      return widget.onTap != null ||
+          widget.onTapDown != null ||
+          widget.onTapUp != null;
+    }
+    if (widget is InkResponse) {
+      return widget.onTap != null;
+    }
+    if (widget is ListTile) {
+      return widget.onTap != null;
+    }
+    if (widget is ButtonStyleButton) {
+      return widget.onPressed != null;
+    }
+    if (widget is IconButton) {
+      return widget.onPressed != null;
+    }
+    if (widget is BottomNavigationBar) {
+      return widget.onTap != null;
+    }
+    if (widget is NavigationBar) {
+      return widget.onDestinationSelected != null;
+    }
+    if (widget is Semantics) {
+      return widget.properties.onTap != null;
+    }
+    return false;
   }
 
   bool _isScrollWidget(String widgetType) {
@@ -1880,6 +1839,19 @@ class AiAppBridge {
     return widgetType == 'EditableText' ||
         widgetType == 'TextField' ||
         widgetType == 'TextFormField';
+  }
+
+  bool _advancesOperableDepth(Widget widget) {
+    // Raw Flutter element trees routinely exceed 140 levels because framework
+    // wrappers are deeply nested. Treat wrappers with no text, value, or action
+    // role as transparent so the public depth bound remains meaningful while
+    // traversal still reaches every onstage element.
+    final String widgetType = widget.runtimeType.toString();
+    return _widgetText(widget).isNotEmpty ||
+        _widgetValue(widget).isNotEmpty ||
+        _isTapWidget(widget) ||
+        _isScrollWidget(widgetType) ||
+        _isInputWidget(widgetType);
   }
 
   String _widgetText(Widget widget) {

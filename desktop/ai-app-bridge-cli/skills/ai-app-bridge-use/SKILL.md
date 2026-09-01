@@ -1,6 +1,6 @@
 ---
 name: ai-app-bridge-use
-description: 使用 AI App Bridge MCP 观察、操作、验证和调试 Android native、Android WebView/H5/CDP、Flutter、iOS native + WDA/XCUITest、WKWebView 和桌面 Web Bridge。能力域包括 core/status/tree/screenshot/logs/network/state/events，app/install/clear-data/launch/freeze/thaw/permissions/appops，action/tap/input/swipe/keyevent/wait/keyboard，flutter/widget/action，webview/H5/CDP，ios/devices/setup/runtime/WDA/H5/flutter，web/session/DOM/logs/network/events/command，diagnostics/logcat/smoke，advanced/batch/port-forward。
+description: 使用 AI App Bridge MCP 观察、操作、验证和调试 Android、Flutter、WebView/H5/CDP、iOS/WDA/WKWebView 和桌面 Web，并通过可观测 Intent/Script operation、FactStore 事实流和实时 agent 决策完成复杂流程。
 ---
 
 # AI App Bridge Use
@@ -9,29 +9,31 @@ description: 使用 AI App Bridge MCP 观察、操作、验证和调试 Android 
 
 AI App Bridge 支持 Android native apps、Android WebView/H5/CDP、Flutter apps、iOS native apps via `AiAppBridgeIOS` + WebDriverAgent/XCUITest、WKWebView，以及桌面 Web Bridge sessions。
 
-默认 MCP surface 只有 `capabilities` 和 `run`；先用 `capabilities` 查 domain、command 和 options，再用 `run` 执行。
+MCP 产品面只定义 `capabilities` 与 `run`：前者发现 domain、command 和 options，后者执行选定命令。命令名只是这套 operation 协议里的领域语法，不形成另一套直接工具或同步执行分支。
 
 目标标识：Android 用 `packageName` 或显式 `port`；iOS 用 `bundleId`，多设备加 `deviceId`，full-control 加 `wdaUrl`；Web 用 `sessionId`，多 target 加 `targetId`。
 
 命令域：
-- `core`: `status`/`tree`/`uia-tree`/`screenshot`/`logs`/`network`/`state`/`events`
+- `core`: `status`/`page-summary`/`tree`/`uia-tree`/`screenshot`/`logs`/`network`/`state`/`events`
 - `app`: `install-apk`/`clear-app-data`/`launch-*`/`freeze-app`/`thaw-app`/`permission-*`/`appops-set`
 - `action`: `tap`/`tap-text`/`tap-uia-text`/`input-text`/`swipe`/`keyevent`/`wait-text`/`keyboard-*`
 - `flutter`: `flutter-tree`/`flutter-nodes`/`flutter-action`/`tap-flutter-text`/`input-flutter-text`/`scroll-flutter`
 - `webview`: `h5-*`/`flutter-h5-*`/`webview-pages`/`webview-network`/`webview-console`
 - `ios`: `ios-devices`/`ios-doctor`/`ios-setup`/`ios-status`/`ios-tree`/`ios-uia-tree`/`ios-tap`/`ios-input`/`ios-swipe`/`ios-h5-*`/`ios-flutter-*`
 - `web`: `web-session-start`/`web-sessions`/`web-status`/`web-dom`/`web-logs`/`web-network`/`web-state`/`web-events`/`web-command`/`web-click`/`web-input`/`web-wait`/`web-scroll`
-- `diagnostics`/`advanced`: `logcat`/`smoke`/`batch`/`forward`/`remove-forward`
+- `diagnostics`/`advanced`: `logcat`/`intent`/`batch`/`execution`/`forward`/`remove-forward`
 
 ## Agent 快速流程
 
 1. 确认目标：Android 使用 `packageName`，iOS 使用 `bundleId`，真机多设备场景传 `deviceId`/UDID；Web 使用 `sessionId`，多 target 时加 `targetId`。没有目标 id 时先从上下文、构建配置或前台 app/session 线索推断。面向具体 app/session 的命令必须传目标 id，只有无法发现 bridge 端口时才传 `port`、`runtimeUrl` 或先启动 Web session。
-2. 发现能力：默认 MCP surface 只有 `capabilities` 和 `run`。不确定命令或参数时先调用 `capabilities`，再用 `run` 执行。
+2. 发现能力：MCP 只有 `capabilities` 和 `run`。不确定命令或参数时先调用 `capabilities`，再用 `run` 执行。
 3. 选择命令路径：按任务类型选 `core`、`app`、`action`、`flutter`、`webview`、`ios`、`web`、`diagnostics` 或 `advanced` 域；不要先退回原始 `adb`、浏览器脚本或坐标猜测。
-4. 用 `batch` 串联相关步骤：观察、操作、等待、截图、tree 验证尽量放进一次 MCP 调用。
-5. 验证可见结果：界面变化必须用 `screenshot` 加 `tree`/`uia-tree` 交叉确认。
-6. 生成截图等默认产物时，让 AI Bridge 自动选择会被当前项目 git 忽略的目录；只有确实需要固定路径时才传 `outFile`/`artifactDir`，且路径必须在 `build`、`.build`、`.dart_tool`、`node_modules/.cache`、`target` 或其他已忽略目录内。
-7. 只在需要稳定动态画面时使用 `freeze-app`/`thaw-app`；如果本轮冻结过 app，最终回复前必须解冻。
+4. 首次或不稳定流程用 managed Intent：读取紧凑页面摘要和事实游标，由 agent 判断目标是否满足、该点哪个候选、该等待还是介入。稳定且已授权的轨迹再用 autonomous Intent 或 Script 加速。
+5. `intent`、`batch` 和 `install-apk` 都会创建可观测 operation。用 `execution` 增量读取进度，并在运行中 `decide`、`pause`、`resume` 或 `cancel`；不要把它们当成等待最终结果的一次性调用。
+6. 按 `_feedback` 的事实引用和 `factCursor` 增量读取历史。agent 需要主动监听时，对 `events`/`logs`/`network`/`state` 的 Host history 读传 `waitMs`，新事实到达即返回；需要时再取完整 tree、截图或其他明细，不要每一步都重复抓全量状态。
+7. 验证可见结果：界面变化用同一 generation 的 `screenshot` 与 `tree`/`uia-tree` 交叉确认。页面自行变化也是新事实，不自动等于错误或成功。
+8. 生成截图等默认产物时，让 AI Bridge 自动选择会被当前项目 git 忽略的目录；只有确实需要固定路径时才传 `outFile`/`artifactDir`，且路径必须在 `build`、`.build`、`.dart_tool`、`node_modules/.cache`、`target` 或其他已忽略目录内。
+9. 只在需要稳定动态画面时使用 `freeze-app`/`thaw-app`；如果本轮冻结过 app，最终回复前必须解冻。
 
 ## 能力发现和调用
 
@@ -45,7 +47,7 @@ AI App Bridge 支持 Android native apps、Android WebView/H5/CDP、Flutter apps
 { "command": "input-text", "includeOptions": true }
 ```
 
-`run` 用 CLI 形式的命令名执行能力，例如：
+`run` 用规范的连字符命令名执行能力，例如：
 
 ```json
 {
@@ -54,16 +56,17 @@ AI App Bridge 支持 Android native apps、Android WebView/H5/CDP、Flutter apps
 }
 ```
 
-如果 MCP 暴露的是 full/legacy surface，直接工具名通常用下划线形式；语义与 `run` 里的连字符命令一致，例如 `tap_text` 对应 `tap-text`。
+所有命令都通过 `run` 调用。不要探测或调用命令同名的 MCP 工具。
 
 ## 任务路由
 
 | 任务 | 首选命令 |
 | --- | --- |
 | 当前 app 状态和桥接信息 | `status` |
+| 当前页面短摘要、变化与原始证据引用 | `page-summary` |
 | 真实可见画面 | `screenshot` |
-| App 内 View 节点 | `tree`，常配 `compact`、`visibleOnly` |
-| 系统窗口、权限弹窗、Compose/跨 app UI | `uia-tree`、`tap-uia-text` |
+| 完整 App 内原始 View tree | `tree` |
+| 完整系统窗口、权限弹窗、Compose/跨 app 原始 XML | `uia-tree`；操作时用 `tap-uia-text` |
 | 点击、输入、等待、滑动、按键 | `tap-text`、`tap`、`input-text`、`wait-text`、`swipe`、`keyevent` |
 | 键盘处理 | `keyboard-state`、`hide-keyboard` |
 | 安装、启动、清数据 | `install-apk`、`launch-app`、`launch-activity`、`clear-app-data` |
@@ -80,13 +83,15 @@ AI App Bridge 支持 Android native apps、Android WebView/H5/CDP、Flutter apps
 | Web Bridge session | `web-provider-status`、`web-session-start`、`web-connect-info`、`web-sessions` |
 | Web DOM 和证据 | `web-status`、`web-dom`、`web-logs`、`web-network`、`web-state`、`web-events` |
 | Web 页面动作 | `web-click`、`web-input`、`web-wait`、`web-scroll`、`web-command` |
-| 自检 | `smoke` |
-| 多步骤串行执行 | `batch` |
+| 已注册目标流程 | `intent`；`install-apk` 是内置安装 Intent 的语法入口 |
+| 可观测多步骤 Script | `batch` |
+| 运行中进度与介入 | `execution` 的 `status`/`decide`/`pause`/`resume`/`cancel` |
+| 历史事实与动作关联 | 对证据命令传 `history: true`，复用 `factCursor`；事件流可加 `includeActions: true`，主动监听可加 `waitMs` |
 | 动态画面稳定 | `freeze-app`、`thaw-app`，只按需使用 |
 
 ## 常用模式
 
-观察当前界面：
+观察当前界面（普通命令也始终返回 `_feedback`，`feedback` 只接受 `auto` 或 `full`）：
 
 ```json
 {
@@ -95,8 +100,7 @@ AI App Bridge 支持 Android native apps、Android WebView/H5/CDP、Flutter apps
     "defaults": { "packageName": "com.example.app" },
     "steps": [
       { "id": "status", "command": "status" },
-      { "id": "shot", "command": "screenshot" },
-      { "id": "tree", "command": "tree", "arguments": { "compact": true, "visibleOnly": true } }
+      { "id": "page", "command": "page-summary" }
     ],
     "stopOnError": true,
     "includeRaw": true
@@ -104,24 +108,60 @@ AI App Bridge 支持 Android native apps、Android WebView/H5/CDP、Flutter apps
 }
 ```
 
-点击并验证结果：
+启动可观测 Script：
 
 ```json
 {
   "command": "batch",
+  "operationId": "continue-flow-1",
+  "executionMode": "managed",
   "arguments": {
+    "version": 1,
     "defaults": { "packageName": "com.example.app" },
     "steps": [
       { "id": "tap", "command": "tap-text", "arguments": { "targetText": "继续" } },
       { "id": "wait", "command": "wait-text", "arguments": { "targetText": "完成", "timeoutSec": 8 } },
-      { "id": "shot-after", "command": "screenshot" },
-      { "id": "tree-after", "command": "tree", "arguments": { "compact": true, "visibleOnly": true } }
+      { "id": "page-after", "command": "page-summary" }
     ],
     "stopOnError": true,
     "includeRaw": true
   }
 }
 ```
+
+增量读取或介入 operation：
+
+```json
+{
+  "command": "execution",
+  "arguments": {
+    "operation": "status",
+    "operationId": "continue-flow-1",
+    "afterSequence": 12,
+    "waitMs": 30000
+  }
+}
+```
+
+当 agent 根据新 generation、页面摘要和 FactStore 事实判断轨迹已偏离时，先发 `pause`；安全点暂停后查询完整证据，再 `resume`、`decide` 或 `cancel`。系统只报告机械事实，不替 agent 判断业务目标是否达成。
+
+主动等待 operation 关联的新 UI/event 事实，不需要新增命令：
+
+```json
+{
+  "command": "events",
+  "packageName": "com.example.app",
+  "arguments": {
+    "history": true,
+    "includeActions": true,
+    "actionId": "continue-flow-1",
+    "factCursor": "opaque-cursor-from-prior-read",
+    "waitMs": 30000
+  }
+}
+```
+
+FactStore 的权威事实载荷只存在 segmented mmap。Host SQLite 只是独立 1 GiB、可从 mmap 重建的查询投影，不与 mmap 配额互相淘汰，也不是失败时的第二存储路径。`_feedback` 不能关闭；`auto` 返回即时机械回执，`full` 额外等待关联 UI 证据。两者都只提供证据，不把“已派发”“命中组件”或“UI 有变化”提升为业务成功。
 
 输入文本：
 
@@ -308,8 +348,7 @@ WebView/H5：
     "defaults": { "packageName": "com.example.app" },
     "steps": [
       { "id": "thaw", "command": "thaw-app" },
-      { "id": "shot", "command": "screenshot" },
-      { "id": "tree", "command": "tree", "arguments": { "compact": true, "visibleOnly": true } },
+      { "id": "page", "command": "page-summary" },
       { "id": "freeze", "command": "freeze-app" }
     ],
     "stopOnError": true,

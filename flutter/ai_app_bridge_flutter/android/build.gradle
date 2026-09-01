@@ -48,6 +48,10 @@ android {
 }
 
 dependencies {
-    debugImplementation 'com.github.mobileAiDev.ai-app-bridge:ai-app-bridge-android:0.2.8'
+    def localAndroidBridge = rootProject.findProject(':ai-app-bridge-android')
+    if (localAndroidBridge != null) {
+        debugImplementation localAndroidBridge
+    } else {
+        debugImplementation 'com.github.mobileAiDev.ai-app-bridge:ai-app-bridge-android:0.2.8'
+    }
 }
-

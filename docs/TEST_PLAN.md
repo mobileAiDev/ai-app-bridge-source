@@ -1,11 +1,11 @@
 # Test Plan
 
-## Compatibility Gate
+## Canonical regression gate
 
-Cross-platform provider work is allowed only when existing Android, Flutter,
-desktop CLI, and MCP behavior stays compatible. Before merging provider-router,
-web, mini program, iOS, or desktop-target changes, run the smallest available
-gate that covers the current code path:
+Cross-platform provider work is allowed only when every public command still
+routes through the canonical MCP operation contract. Before merging provider,
+Web, mini program, iOS, or desktop-target changes, run the smallest available
+gate that covers the changed path:
 
 ```bash
 cd desktop/ai-app-bridge-cli && npm run check
@@ -15,9 +15,10 @@ cd ios/ai-app-bridge-ios && swift package dump-package && xcodebuild -scheme AiA
 cd flutter/ai_app_bridge_flutter && flutter analyze --no-pub
 ```
 
-When a device is available, also run the Android sample smoke below. Existing
-Android/MCP commands must keep their current names, arguments, and output/error
-shapes unless a migration note and compatibility alias are provided.
+When a device is available, also run the Android sample flow below. High-level
+command names may remain stable, but they must be syntax inside
+`capabilities`/`run`; tests must fail if a direct MCP tool, opaque synchronous
+Intent/Script path, optional feedback path, or second fact-payload store appears.
 
 ## Static Checks
 
@@ -29,17 +30,25 @@ cd desktop/ai-app-bridge-cli && npm test
 node bin/ai-app-bridge.js --help
 ```
 
-## Android Sample Smoke
+The direct Node invocation above is a module-level provider diagnostic. Product
+acceptance uses only MCP `capabilities` and `run`.
 
-Build and install the sample app, then run:
+## Android sample operation flow
 
-```bash
-node desktop/ai-app-bridge-cli/bin/ai-app-bridge.js smoke --package-name io.github.mobileaidev.aiappbridge.sample
-```
-
-The smoke covers status, Android tree, UIAutomator tree, screenshot, native tap, native WebView DOM operations, logs, network, state, events, permission state, Flutter snapshot availability when a Flutter host is present, and OkHttp auto capture when the plugin is enabled.
+Build and install the sample app, then start the local MCP server. Discover the
+commands through `capabilities` and use `run` for the entire flow. Cover status,
+Android tree, UIAutomator tree, screenshot, native tap, native WebView DOM
+operations, logs, network, state, events, permission state, Flutter snapshot
+availability when a Flutter host is present, and OkHttp auto capture when the
+plugin is enabled.
 It also attaches to the sample WebView through DevTools/CDP and verifies H5
 network and console capture.
+
+Use `batch` as the canonical Script operation and supply an `operationId`. While
+it runs, prove `execution status` can read incremental progress, `pause` stops
+before the next mutation at a safe point, `resume` continues, and `cancel`
+produces a persisted terminal fact. Repeat with `managed` and `autonomous`;
+both must keep feedback, FactStore persistence, and agent intervention.
 
 ## iOS Full-Control Smoke
 
@@ -52,6 +61,10 @@ Prerequisites:
 - WebDriverAgentRunner can be signed and started by `ios-setup --start-wda --team-id <APPLE_TEAM_ID>`, or is already reachable through an explicit `--wda-url`.
 
 Run:
+
+The `node .../ai-app-bridge.js` commands below are internal provider probes.
+Repeat the observable app operations through MCP `run`; only that path counts
+as product-interface acceptance.
 
 ```bash
 cd desktop/ai-app-bridge-cli && npm run check
@@ -112,25 +125,40 @@ Then start `ai-app-bridge-mcp`, run `web-session-start`, open
 `web-dom`, `web-logs`, `web-network`, `web-state`, `web-events`, and
 `web-command`.
 
-## External App Validation
+## External app validation
 
-For unattended compatibility runs, validate at least:
+For unattended real-app runs, use canonical MCP `run` calls to validate at
+least `status`, `tree`, `screenshot`, `keyboard-state`, `install-apk`,
+`webview-pages`, and `webview-network`. Include a complex open-source native
+App, Flutter App, H5/WebView flow, dynamic page, and system/OEM popup path; the
+controlled fixtures are regression hosts, not acceptance evidence.
 
-```bash
-node desktop/ai-app-bridge-cli/bin/ai-app-bridge.js status --package-name <package>
-node desktop/ai-app-bridge-cli/bin/ai-app-bridge.js tree --package-name <package>
-node desktop/ai-app-bridge-cli/bin/ai-app-bridge.js screenshot --package-name <package> --out-file <file>
-node desktop/ai-app-bridge-cli/bin/ai-app-bridge.js keyboard-state --package-name <package>
-node desktop/ai-app-bridge-cli/bin/ai-app-bridge.js install-apk --package-name <package> --apk-path <apk>
-node desktop/ai-app-bridge-cli/bin/ai-app-bridge.js webview-pages --package-name <package>
-node desktop/ai-app-bridge-cli/bin/ai-app-bridge.js webview-network --package-name <package> --duration-ms 3000
-```
+Run four rounds: happy path, state/edge matrix, interruption and recovery, then
+code-informed regression. Preserve target identity, `operationId`, generation,
+timestamps, FactStore cursor ranges, screenshots, trees, logs/network facts,
+action receipts, and agent decisions for every conclusion.
 
 Large Gradle apps should run under an external watchdog that records the last
 output timestamp, build process state, and APK artifact presence before killing
 a stale run.
 
-On ROMs with managed installers, `install-apk` should be exercised on both a
-fresh package install and a reinstall. The expected result should include
-`installMode=new_install` or `installMode=reinstall`, any installer button taps,
-and a final installed package state.
+On ROMs with managed installers, exercise `install-apk` as the
+`android.install_apk` Intent proxy on both a fresh install and reinstall. During
+OEM scanning, delayed confirmation, ambiguous buttons, and foreground drift,
+the operation must persist and report new generations immediately. The agent,
+not the installer helper, decides whether to wait, choose a candidate, pause,
+or cancel. The result includes `installMode`, action receipts, final package
+state, and FactStore evidence references; those mechanical facts do not by
+themselves prove the user goal succeeded.
+
+## Storage and feedback invariants
+
+- Segmented mmap is the only authoritative payload store on every platform.
+- Host SQLite is a rebuildable query projection with an independent 1 GiB
+  budget; filling or rebuilding it cannot evict mmap facts.
+- Partition saturation cannot let one stream consume the full fact budget.
+- Corruption, projection failure, low disk, restart, and cursor-gap tests must
+  report explicit persistence health; they cannot silently use another payload
+  engine or call memory persistent.
+- `_feedback` is present for every normal object result. Only `auto` and `full`
+  are accepted; neither assigns semantic success.

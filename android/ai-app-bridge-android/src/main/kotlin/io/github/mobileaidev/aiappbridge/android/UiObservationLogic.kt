@@ -53,6 +53,22 @@ internal object CaptureActionContext {
     }
 }
 
+/** Android generated View ids occupy only the low 24 bits and are not resource-table ids. */
+internal fun isPackagedResourceId(id: Int): Boolean = id != -1 && (id ushr 24) != 0
+
+internal fun shouldEmitRenderObservation(
+    actionId: String?,
+    hasObservableNodeChange: Boolean,
+    lastIdleEmitAtMs: Long,
+    nowMs: Long,
+    idleMinIntervalMs: Long,
+): Boolean {
+    if (!actionId.isNullOrBlank()) return true
+    if (!hasObservableNodeChange) return false
+    if (lastIdleEmitAtMs == Long.MIN_VALUE) return true
+    return nowMs - lastIdleEmitAtMs >= idleMinIntervalMs
+}
+
 internal data class UiBounds(
     val left: Int,
     val top: Int,
@@ -290,6 +306,15 @@ internal class UiStabilityTracker(
             previous = previous,
             stableForMs = stableForMs,
         )
+    }
+
+    /**
+     * A render-only transition (for example a blinking text cursor) may be
+     * sampled as visual evidence, but its quiet edge is not a new semantic UI
+     * stable point. Keep the latest fingerprint while disarming that signal.
+     */
+    fun suppressStableForCurrentChange() {
+        stableEmitted = true
     }
 }
 

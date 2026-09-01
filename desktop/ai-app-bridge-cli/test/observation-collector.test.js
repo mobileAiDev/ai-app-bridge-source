@@ -8,18 +8,15 @@ const test = require('node:test');
 const { EventEmitter } = require('node:events');
 
 const { ObservationCollector } = require('../bin/observation-collector');
-const { targetFor } = require('../bin/target-execution');
-const { FactCache } = require('../bin/fact-cache');
+const { targetFor } = require('../bin/execution-core');
 const { FactRecorder } = require('../bin/fact-recorder');
+const { createTemporarySegmentedStore } = require('../test-support/segmented-store');
 
-function createSqliteCache(t, budgetBytes = 2 * 1024 * 1024) {
-  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-app-bridge-observation-'));
-  const cache = new FactCache({ directory, budgetBytes });
-  t.after(() => {
-    cache.close();
-    fs.rmSync(directory, { recursive: true, force: true });
+function createFactStoreCache(t, budgetBytes = 2 * 1024 * 1024) {
+  return createTemporarySegmentedStore(t, {
+    prefix: 'ai-app-bridge-observation-',
+    budgetBytes,
   });
-  return cache;
 }
 
 test('does not register device-only iOS commands without an app or runtime target', () => {
@@ -36,6 +33,36 @@ test('does not register device-only iOS commands without an app or runtime targe
     reason: 'observable_target_required',
   });
   assert.equal(collector.status().targetCount, 0);
+});
+
+test('Observer and ExecutionCore share canonical Android, iOS, and Web target identity', () => {
+  const collector = new ObservationCollector({
+    rawRunner: async () => ({ ok: true }),
+    recordEvidence: async () => {},
+    recordDeviceLog: async () => {},
+    spawn: () => null,
+  });
+
+  const android = collector.register('status', { port: 18080 });
+  const androidOtherPort = collector.register('status', { port: 18081 });
+  assert.equal(android.target.key, targetFor('status', { port: 18080 }).key);
+  assert.notEqual(android.target.key, androidOtherPort.target.key);
+
+  const ios = collector.register('ios-status', { runtimeUrl: 'http://127.0.0.1:19000' });
+  const iosOtherRuntime = collector.register('ios-status', { runtimeUrl: 'http://127.0.0.1:19001' });
+  assert.equal(
+    ios.target.key,
+    targetFor('ios-status', { runtimeUrl: 'http://127.0.0.1:19000' }).key,
+  );
+  assert.notEqual(ios.target.key, iosOtherRuntime.target.key);
+
+  const webDefault = collector.register('web-click', { sessionId: 'web-default' });
+  const webMain = collector.register('web-click', { sessionId: 'web-default', targetId: 'main' });
+  assert.equal(webDefault.target.key, targetFor('web-click', { sessionId: 'web-default' }).key);
+  assert.equal(webDefault.target.key, webMain.target.key);
+  assert.equal(webMain.registered, false);
+  assert.equal(webDefault.target.targetId, 'main');
+  assert.equal(collector.status().targetCount, 5);
 });
 
 test('bounds persistent observers and stops polling the least recently used target', async () => {
@@ -235,6 +262,14 @@ test('registers one background observer per Android target and pulls each eviden
     'state',
     'events',
   ]);
+  assert.equal(
+    calls.every((call) => (
+      call.args.adbSerialPriority === 'background'
+      && call.args.adbTimeoutRecovery === false
+    )),
+    true,
+    `Android observer poll escaped its read-only ADB context: ${JSON.stringify(calls)}`,
+  );
   assert.equal(recorded.length, 5);
   assert.equal(recorded[1].context.runtimeEpoch, 'android-run-1');
   assert.equal(recorded[1].context.target.serial, 'android-1');
@@ -359,8 +394,8 @@ test('persists explicitly opted-in logcat as device evidence without app package
   const timers = new ManualTimers();
   const child = fakeChildProcess();
   const recordedArgs = [];
-  const cache = createSqliteCache(t);
-  const recorder = new FactRecorder({ cache, now: timers.now });
+  const cache = createFactStoreCache(t);
+  const recorder = new FactRecorder({ store: cache, now: timers.now });
   const collector = new ObservationCollector({
     rawRunner: async (command) => (
       command === 'status'
@@ -391,7 +426,7 @@ test('persists explicitly opted-in logcat as device evidence without app package
     deviceLogScope: 'device',
     buffers: ['main', 'system', 'crash'],
   });
-  const fact = cache.query({ partition: 'device-log' }).items[0];
+  const fact = cache.read({ partitions: ['device-log'] }).items[0];
   assert.equal(fact.targetKey, 'android-device:["android-device-scope",""]');
   assert.deepEqual(fact.app, {
     kind: 'android-device',
@@ -455,6 +490,37 @@ test('resets every Web evidence cursor when the connected generation changes', a
     events: 200,
   });
 
+  await collector.stop();
+});
+
+test('observer channels bound proactive polling and ui aliases to the event stream', async () => {
+  const timers = new ManualTimers();
+  const calls = [];
+  const recorded = [];
+  const collector = new ObservationCollector({
+    rawRunner: async (command) => {
+      calls.push(command);
+      if (command === 'status') return { ok: true, debugBridge: { runtimeEpoch: 'runtime-1' } };
+      return { ok: true, items: [] };
+    },
+    recordEvidence: async (command) => { recorded.push(command); },
+    recordDeviceLog: async () => {},
+    spawn: () => null,
+    clock: timers.now,
+    timers,
+  });
+
+  const registration = collector.register('tap', {
+    serial: 'android-1',
+    packageName: 'com.example.app',
+    observerChannels: ['ui', 'network'],
+  });
+  assert.deepEqual(registration.target.channels, ['events', 'network']);
+  collector.start();
+  await timers.advanceBy(0);
+
+  assert.deepEqual(calls, ['status', 'events', 'network']);
+  assert.deepEqual(recorded, ['events', 'network']);
   await collector.stop();
 });
 
@@ -671,6 +737,60 @@ test('stop drains final complete and partial logcat lines and leaves no timer or
   assert.equal(collector.status().deviceLogs[0].queuedLines, 0);
 });
 
+test('explicit unregister retires one target, waits for its in-flight poll, and leaves no logcat or timer', async () => {
+  const timers = new ManualTimers();
+  const statusResult = deferred();
+  const child = fakeChildProcess();
+  const calls = [];
+  const collector = new ObservationCollector({
+    rawRunner: async (command) => {
+      calls.push(command);
+      if (command === 'status') return statusResult.promise;
+      return { ok: true, items: [] };
+    },
+    recordEvidence: async () => {},
+    recordDeviceLog: async () => {},
+    spawn: () => child,
+    clock: timers.now,
+    timers,
+    pollIntervalMs: 100,
+  });
+  const targetArgs = {
+    serial: 'android-unregister',
+    packageName: 'com.example.unregister',
+    observerChannels: ['status', 'events', 'device-log'],
+    deviceLogScope: 'device',
+  };
+
+  const registration = collector.register('tap', targetArgs);
+  collector.start();
+  await timers.advanceBy(0);
+  assert.equal(collector.lookup('tap', targetArgs).key, registration.target.key);
+  assert.equal(calls.length, 1);
+  assert.equal(collector.status().deviceLogs.length, 1);
+
+  let unregisterSettled = false;
+  const unregisterPromise = collector.unregister('page-summary', targetArgs).then((result) => {
+    unregisterSettled = true;
+    return result;
+  });
+  await settleAsyncWork();
+  assert.equal(unregisterSettled, false);
+  assert.equal(collector.status().targetCount, 0);
+  assert.equal(collector.status().deviceLogs.length, 0);
+  assert.equal(child.killed, true);
+  assert.equal(timers.tasks.size, 0);
+
+  statusResult.resolve({ ok: true, debugBridge: { runtimeEpoch: 'retired-runtime' } });
+  const unregistration = await unregisterPromise;
+  assert.equal(unregistration.unregistered, true);
+  assert.equal(unregistration.target.key, registration.target.key);
+  assert.deepEqual(calls, ['status']);
+  assert.equal(collector.lookup('tap', targetArgs), null);
+  assert.equal(timers.tasks.size, 0);
+  await collector.stop();
+});
+
 test('waits for every in-flight evidence pull before backing off so failed cycles cannot overlap', async () => {
   const timers = new ManualTimers();
   const slowLogs = deferred();
@@ -710,7 +830,50 @@ test('waits for every in-flight evidence pull before backing off so failed cycle
   await collector.stop();
 });
 
-test('keeps connection hints across duplicate registration and accepts TargetExecution target identity', async () => {
+test('stop waits for an in-flight poll before the FactStore can close', async () => {
+  const timers = new ManualTimers();
+  const statusResult = deferred();
+  let closed = false;
+  let recorded = 0;
+  let recordedAfterClose = false;
+  const collector = new ObservationCollector({
+    rawRunner: async () => statusResult.promise,
+    recordEvidence: async () => {
+      if (closed) recordedAfterClose = true;
+      recorded += 1;
+    },
+    recordDeviceLog: async () => {},
+    spawn: () => null,
+    clock: timers.now,
+    timers,
+  });
+
+  collector.register('status', {
+    port: 18080,
+    observerChannels: ['status'],
+  });
+  collector.start();
+  await timers.advanceBy(0);
+
+  let stopSettled = false;
+  const stopPromise = collector.stop().then(() => {
+    stopSettled = true;
+  });
+  await settleAsyncWork();
+  const settledBeforePoll = stopSettled;
+
+  statusResult.resolve({ ok: true, debugBridge: { runtimeEpoch: 'stopping-runtime' } });
+  await stopPromise;
+  closed = true;
+  await settleAsyncWork();
+
+  assert.equal(settledBeforePoll, false);
+  assert.equal(recorded, 1);
+  assert.equal(recordedAfterClose, false);
+  assert.equal(timers.tasks.size, 0);
+});
+
+test('keeps connection hints across duplicate registration and accepts ExecutionCore target identity', async () => {
   const timers = new ManualTimers();
   const calls = [];
   const collector = new ObservationCollector({
@@ -751,7 +914,7 @@ test('keeps connection hints across duplicate registration and accepts TargetExe
   const iosStatus = calls.find((call) => call.command === 'ios-status');
   assert.equal(iosStatus.args.runtimeUrl, 'http://127.0.0.1:19000');
   const webTarget = collector.status().targets.find((target) => target.kind === 'web');
-  assert.equal(webTarget.targetId, '');
+  assert.equal(webTarget.targetId, 'main');
   assert.equal(webTarget.lastActionId, 'web-action-1');
 
   await collector.stop();
@@ -897,8 +1060,8 @@ test('restarts a shared device stream when a later registration explicitly expan
 test('passes a complete batch object directly to FactRecorder without an integration adapter', async (t) => {
   const timers = new ManualTimers();
   const child = fakeChildProcess();
-  const cache = createSqliteCache(t);
-  const recorder = new FactRecorder({ cache, now: timers.now });
+  const cache = createFactStoreCache(t);
+  const recorder = new FactRecorder({ store: cache, now: timers.now });
   const collector = new ObservationCollector({
     rawRunner: async (command) => (
       command === 'status'
@@ -921,7 +1084,7 @@ test('passes a complete batch object directly to FactRecorder without an integra
   child.stdout.emit('data', '1700000000.000 persisted line\n');
   await timers.advanceBy(250);
 
-  const facts = cache.query({ partition: 'device-log' }).items;
+  const facts = cache.read({ partitions: ['device-log'] }).items;
   assert.equal(facts.length, 1);
   assert.deepEqual(facts[0].payload.record.lines, ['1700000000.000 persisted line']);
   assert.deepEqual(facts[0].payload.record.buffers, ['main', 'system', 'crash']);
@@ -932,8 +1095,8 @@ test('passes a complete batch object directly to FactRecorder without an integra
 test('attributes device-log batches by observedAtMs across two rapid actions', async (t) => {
   const timers = new ManualTimers(1_015);
   const child = fakeChildProcess();
-  const cache = createSqliteCache(t);
-  const recorder = new FactRecorder({ cache, now: timers.now, actionCompletionGraceMs: 25 });
+  const cache = createFactStoreCache(t);
+  const recorder = new FactRecorder({ store: cache, now: timers.now, actionCompletionGraceMs: 25 });
   const collector = new ObservationCollector({
     rawRunner: async (command) => (
       command === 'status'
@@ -970,7 +1133,7 @@ test('attributes device-log batches by observedAtMs across two rapid actions', a
   child.stdout.emit('data', 'second action evidence\n');
   await timers.advanceBy(1);
 
-  const facts = cache.query({ partition: 'device-log' }).items;
+  const facts = cache.read({ partitions: ['device-log'] }).items;
   assert.equal(facts.find((fact) => fact.payload.record.lines[0] === 'first action evidence').actionId, 'action-first');
   assert.equal(facts.find((fact) => fact.payload.record.lines[0] === 'second action evidence').actionId, 'action-second');
   await collector.stop();

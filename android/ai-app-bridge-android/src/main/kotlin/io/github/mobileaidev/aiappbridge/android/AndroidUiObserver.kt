@@ -26,12 +26,19 @@ import java.security.SecureRandom
 internal class AndroidUiObserver(
     private val mainHandler: Handler,
     private val eventSink: (category: String, name: String, data: JSONObject) -> Unit,
+    private val factPayloadFactory: (
+        category: String,
+        name: String,
+        data: JSONObject,
+    ) -> SanitizedFactPayload? = { _, _, _ -> null },
+    private val factSink: AndroidUiFactSink = AndroidUiFactSink.NONE,
     private val minSampleIntervalMs: Long = 100L,
     private val stableAfterMs: Long = 350L,
     private val discoveryIntervalMs: Long = 500L,
     private val maxNodes: Int = 600,
     private val maxDepth: Int = 32,
     private val maxChangedNodes: Int = 24,
+    private val idleRenderMinIntervalMs: Long = 5_000L,
 ) {
     private val tracker = UiStabilityTracker(stableAfterMs)
     private val renderVersion = AtomicLong(0L)
@@ -39,9 +46,12 @@ internal class AndroidUiObserver(
     private val pendingTriggers = LinkedHashSet<String>()
     private val observedRoots = mutableListOf<ObservedRoot>()
     private var activityRef = WeakReference<Activity>(null)
+    @Volatile
     private var active = false
     private var samplePending = false
     private var lastSampleAtMs = 0L
+    private var lastIdleRenderEmitAtMs = Long.MIN_VALUE
+    private var suppressedIdleRenderSamples = 0L
 
     private val sampleRunnable = Runnable {
         samplePending = false
@@ -142,6 +152,8 @@ internal class AndroidUiObserver(
         }
     }
 
+    fun isActive(): Boolean = active
+
     private fun attachOnMain(activity: Activity, reason: String) {
         val current = activityRef.get()
         if (active && current === activity) {
@@ -206,15 +218,39 @@ internal class AndroidUiObserver(
         refreshRootListeners(roots)
         val fingerprint = captureFingerprint(activity, roots)
         val signal = tracker.observe(fingerprint, nowMs) ?: return
-        emitSignal(signal, triggers)
-        if (signal.kind == UiObservationSignalKind.CHANGED) {
+        val scheduleStable = emitSignal(signal, triggers, nowMs)
+        if (scheduleStable) {
             mainHandler.removeCallbacks(stableRunnable)
             mainHandler.postDelayed(stableRunnable, stableAfterMs)
         }
     }
 
-    private fun emitSignal(signal: UiObservationSignal, triggers: String) {
+    private fun emitSignal(signal: UiObservationSignal, triggers: String, nowMs: Long): Boolean {
         val current = signal.current
+        val diff = if (signal.kind == UiObservationSignalKind.CHANGED && signal.previous != null) {
+            UiFingerprintDiff.between(signal.previous, current, maxChangedNodes)
+        } else {
+            null
+        }
+        val renderOnly = diff?.let { it.renderChanged && !it.semanticChanged } == true
+        val hasObservableNodeChange = diff?.updatedCount?.let { it > 0 } == true
+        if (renderOnly) {
+            tracker.suppressStableForCurrentChange()
+        }
+        if (renderOnly && !shouldEmitRenderObservation(
+                actionId = CaptureActionContext.currentActionId(),
+                hasObservableNodeChange = hasObservableNodeChange,
+                lastIdleEmitAtMs = lastIdleRenderEmitAtMs,
+                nowMs = nowMs,
+                idleMinIntervalMs = idleRenderMinIntervalMs,
+            )
+        ) {
+            suppressedIdleRenderSamples += 1
+            return false
+        }
+        if (renderOnly && CaptureActionContext.currentActionId().isNullOrBlank()) {
+            lastIdleRenderEmitAtMs = nowMs
+        }
         val data = JSONObject()
             .put("fingerprint", current.hash)
             .put("activity", current.activityClassName)
@@ -226,14 +262,17 @@ internal class AndroidUiObserver(
             .put("windowTypes", JSONArray(current.windowTypes))
             .put("truncated", current.truncated)
             .put("trigger", triggers)
+        if (suppressedIdleRenderSamples > 0L) {
+            data.put("suppressedRenderSamples", suppressedIdleRenderSamples)
+            suppressedIdleRenderSamples = 0L
+        }
         signal.previous?.let {
             data
                 .put("previousFingerprint", it.hash)
                 .put("previousActivity", it.activityClassName)
         }
         current.focusedNode?.let { data.put("focused", focusJson(it)) }
-        if (signal.kind == UiObservationSignalKind.CHANGED && signal.previous != null) {
-            val diff = UiFingerprintDiff.between(signal.previous, current, maxChangedNodes)
+        if (diff != null) {
             data
                 .put("addedNodeCount", diff.addedCount)
                 .put("removedNodeCount", diff.removedCount)
@@ -267,6 +306,7 @@ internal class AndroidUiObserver(
             name = if (signal.kind == UiObservationSignalKind.CHANGED) "ui.changed" else "ui.stable",
             data = data,
         )
+        return signal.kind == UiObservationSignalKind.CHANGED && !renderOnly
     }
 
     private fun captureFingerprint(activity: Activity, roots: List<ObservedWindow>): UiFingerprint {
@@ -500,7 +540,7 @@ internal class AndroidUiObserver(
     }
 
     private fun resourceName(activity: Activity, id: Int): String {
-        if (id == View.NO_ID) {
+        if (!isPackagedResourceId(id)) {
             return ""
         }
         return try {
@@ -515,6 +555,11 @@ internal class AndroidUiObserver(
             eventSink(category, name, data)
         } catch (_: Throwable) {
             // UI observation must never affect the host app.
+        }
+        try {
+            factPayloadFactory(category, name, data)?.let(factSink::enqueue)
+        } catch (_: Throwable) {
+            // Durable observation is optional and must never affect the host app.
         }
     }
 

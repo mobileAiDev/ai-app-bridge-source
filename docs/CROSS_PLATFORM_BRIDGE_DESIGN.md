@@ -1,38 +1,36 @@
-# Cross-Platform Bridge Design
+# Canonical Cross-Platform Bridge Design
 
 ## Purpose
 
-AI App Bridge should evolve from an Android/Flutter-specific bridge into a
-compatibility-first runtime evidence platform. The core product loop stays the
-same across every target:
+AI App Bridge is a cross-platform runtime evidence and operation system. The
+same product loop applies to every target:
 
 ```text
 observe -> act -> collect evidence -> verify -> iterate
 ```
 
-The platform-specific pieces should become providers behind one shared agent
-contract. Android and Flutter remain first-class targets and their existing
-behavior is the compatibility baseline.
+Platform-specific pieces are providers behind one shared agent contract.
 
-## Compatibility Contract
+## Canonical Contract
 
-Existing Android, Flutter, desktop CLI, and MCP behavior must not regress while
-the architecture is generalized.
-
-- Existing CLI command names, arguments, default output shapes, and error
-  semantics remain stable.
-- Existing compact MCP flow stays stable: `capabilities` lists command domains
-  and `run` executes one command or a serial `batch`.
+- MCP has one product entry: `capabilities` lists command domains and `run`
+  executes commands. High-level command names are syntax within this contract.
+- Every mutation is represented by the same operation model and produces
+  mandatory structured feedback and FactStore references.
+- `intent`, `batch`, and high-level proxies such as `install-apk` create
+  observable operations. There is no opaque synchronous execution branch.
+- `managed` and `autonomous` change who chooses ordinary next steps, not
+  whether evidence is persisted or whether the agent can observe, pause,
+  resume, decide, or cancel.
 - Android app-specific commands continue to use `packageName` or explicit
-  `port`; new non-Android targets must not weaken those checks.
-- Android runtime, Android Gradle plugin, and Flutter plugin dependencies do
-  not need to change for the first architecture phase.
+  `port`; non-Android targets use their own explicit identity.
 - New targets use `sessionId`, `targetId`, or provider-specific IDs instead of
   overloading Android `packageName`.
-- Provider work must be additive until a full compatibility pass proves the
-  refactor is safe.
+- Mechanical facts never decide semantic success. The agent correlates the
+  current generation with action receipts, history, logs, network, screenshots,
+  trees, and checkpoints before deciding.
 
-Current public MCP domains are the stable discovery entry point:
+Current MCP domains are discovered through `capabilities`:
 
 ```text
 core: status/tree/uia-tree/screenshot/logs/network/state/events
@@ -42,8 +40,8 @@ flutter: widget tree/nodes/action/tap/input/scroll
 webview: Android H5, Flutter H5, WebView CDP pages/network/console
 ios: devices/setup/runtime evidence/WDA actions/WKWebView/Flutter iOS
 web: session/dom/logs/network/state/events/command/click/input/wait/scroll
-diagnostics: logcat/smoke
-advanced: batch/port-forward
+diagnostics: logcat
+advanced: intent/batch/execution/port-forward
 ```
 
 ## Layers
@@ -51,7 +49,7 @@ advanced: batch/port-forward
 ```text
 Agent / MCP client
   |
-Desktop CLI / MCP server
+Desktop MCP operation controller
   |
 Provider router
   |-- android provider      existing ADB + in-app HTTP bridge
@@ -65,11 +63,9 @@ Provider router
 The provider router is the seam for new platforms. It should not force platform
 details into the shared command model.
 
-The first desktop implementation can keep Android commands on the current
-short-lived CLI execution path. Providers that require live sessions, such as
-web and mini program SDK connections, should run inside the MCP/desktop process
-or a managed session server. Do not force session-based targets into the
-existing Android spawn-and-exit command path.
+Providers that require live sessions, such as web and mini program SDK
+connections, run inside the MCP/desktop process or a managed session server.
+All providers still report into the same operation and FactStore contracts.
 
 ## Shared Target Model
 
@@ -94,8 +90,9 @@ Every target exposes a compact status object and a capability map:
 }
 ```
 
-Provider commands may expose different capabilities, but common evidence should
-use the same names and cursor behavior whenever possible.
+Provider commands may expose different capabilities, but common evidence uses
+the same target identity, generation, timestamp, operation id, and opaque cursor
+behavior.
 
 Target validation should be provider-aware:
 
@@ -106,9 +103,9 @@ Target validation should be provider-aware:
 - Commands with multiple live candidates must return an ambiguity error and the
   candidate list instead of guessing.
 
-## Evidence Model
+## Fact and evidence model
 
-The current Android/Flutter capture model is the canonical baseline:
+Every provider contributes to the same FactStore timeline:
 
 - `logs`
 - `network`
@@ -118,6 +115,14 @@ The current Android/Flutter capture model is the canonical baseline:
 - `screenshot`
 - `status`
 - `commandResult`
+- operation progress, decisions, checkpoints, and receipts
+- compact UI summaries plus references to full trees and screenshots
+
+Segmented mmap is the only authoritative fact-payload store. Android, iOS, and
+Host budgets are local to their own device or host. Partition quotas keep
+network, App logs, device logs, UI, actions, notes, and index facts from
+crowding one another out. Host SQLite is an independent 1 GiB rebuildable query
+projection; it never stores payloads and never participates in mmap eviction.
 
 Capture streams keep incremental cursors:
 
@@ -126,48 +131,44 @@ Capture streams keep incremental cursors:
 - `limit`
 
 Sensitive payload redaction remains mandatory for network and state records.
+Every normal result carries `_feedback`; `auto` reports immediate mechanical
+feedback, while `full` may wait for correlated UI evidence. Feedback cannot be
+disabled and neither mode assigns business success.
 
-## Provider Phases
+## Implementation workstreams
 
-### Phase 0: Document And Verify
+### Operation controller
 
-- Write the cross-platform architecture and web bridge plan.
-- Add a compatibility gate to the test plan.
-- Run desktop CLI/MCP, Android runtime/plugin, and Flutter checks.
-- Do not change Android/Flutter runtime code in this phase.
+- Validate target identity before dispatch.
+- Route ordinary actions, Intent, and Script through shared feedback,
+  persistence, action serialization, and idempotency seams.
+- Keep `execution` control outside the target mutation queue so an agent can
+  observe or stop a running operation promptly.
 
-### Phase 1: Desktop Provider Router
+### Platform observation
 
-- Keep current Android commands and MCP behavior working exactly as they do now.
-- Add provider metadata and target-type aware validation in desktop code, for
-  example `targetKind: "android-app" | "web-target" | "none"`.
-- Keep legacy command names as stable aliases.
-- Introduce provider-owned command groups only after tests lock down current
-  behavior.
+- Android, Flutter, and iOS runtimes emit coalesced UI generations and write
+  facts locally before Host collection.
+- Web and WebView providers emit DOM/surface changes, console, network, and
+  registered command receipts into the same Host timeline.
+- System UI providers add external window/dialog evidence without assigning a
+  semantic verdict.
 
-### Phase 2: Web Bridge
+### Provider expansion
 
-- Add a web SDK and a desktop-side web session provider.
-- Use WebSocket as the primary transport and HTTP polling as a fallback.
-- Reuse `logs`, `network`, `state`, `events`, `dom`, `command`, and `batch`
-  evidence semantics.
-- Publish only after local package checks, dry-run packaging, and explicit
-  release approval.
+- Web uses its SDK session and optional CDP/Playwright outer control.
+- Mini programs use a JS SDK session plus DevTools/ADB reverse helpers.
+- iOS uses Swift runtime evidence plus XCUITest/WebDriverAgent for system UI.
+- Desktop uses Web/CDP for Electron/CEF and OS accessibility for native apps.
 
-### Phase 3: Mini Program Bridge
+### Real-app validation
 
-- Add a mini program JS SDK that connects to the agent session server.
-- Prefer ADB reverse for Android true-device debug sessions.
-- Use DevTools automation and device UI automation as optional outer layers.
+- Validate complex open-source native, Flutter, H5/WebView, dynamic-page, and
+  system-popup flows; fixtures only protect local regressions.
+- Run managed discovery before autonomous replay, inject drift and blockers,
+  and prove the agent can query FactStore and intervene at safe points.
 
-### Phase 4: iOS And Desktop
-
-- iOS: Swift SDK for app-level evidence, plus XCUITest/WebDriverAgent for
-  system/UI surfaces.
-- Desktop: Electron/CEF through web/CDP first; native desktop through SDK and
-  OS accessibility APIs.
-
-## Compatibility Gate
+## Regression gate
 
 Any provider-router refactor must pass at least:
 
@@ -177,7 +178,7 @@ cd desktop/ai-app-bridge-cli && npm run check
 cd flutter/ai_app_bridge_flutter && flutter analyze --no-pub
 ```
 
-When a device is available, also run the Android sample smoke from
+When a device is available, also run the Android sample operation flow from
 `docs/TEST_PLAN.md`.
 
 ## Release And Secret Handling
@@ -188,11 +189,10 @@ When a device is available, also run the Android sample smoke from
   generated logs, or progress docs.
 - Run package validation and `npm publish --dry-run` before any real publish.
 - Publishing requires an explicit final confirmation after the package shape is
-  stable and compatibility checks pass.
+  stable and regression checks pass.
 
 ## Decision
 
-Generalization is feasible and should be additive. The first invariant is that
-Android, Flutter, CLI, and MCP stay stable. New platform work should enter
-through provider-specific sessions and shared evidence schemas, not by changing
-the existing Android runtime contract.
+One canonical contract is the invariant. New platform work enters through
+provider-specific sessions, then joins the shared operation, feedback, target
+identity, and FactStore schemas before it is exposed to an agent.

@@ -442,10 +442,18 @@ class WebBridgeProvider {
     }
     this.pendingCommands.delete(message.commandId);
     if (message.ok === false) {
+      const structured = message.result && typeof message.result === 'object'
+        ? message.result
+        : {};
       pending.resolve({
+        ...structured,
         ok: false,
-        error: message.error || 'web_command_error',
-        value: message.value,
+        error: structured.error || message.error || 'web_command_error',
+        ...(
+          message.value !== undefined && !Object.prototype.hasOwnProperty.call(structured, 'value')
+            ? { value: message.value }
+            : {}
+        ),
       });
       return;
     }

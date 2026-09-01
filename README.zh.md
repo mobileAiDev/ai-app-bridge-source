@@ -22,9 +22,9 @@ AI App Bridge 让自主 AI agent 可以直接接入正在运行的 Android、iOS
 - iOS native app：`AiAppBridgeIOS` 提供 UIKit/WKWebView/logs/network/state/events，WebDriverAgent/XCUITest 提供截图、UI tree、tap、input、swipe 和系统 UI
 - 桌面 Web Bridge session：浏览器 SDK 提供 DOM、logs、network、state、events、白名单 command、click/input/wait 和 scroll
 
-MCP 命令域：`core`（`status`、`tree`、`uia-tree`、`screenshot`、`logs`、`network`、`state`、`events`）、`app`（安装、清数据、启动、freeze/thaw、权限、appops）、`action`（tap、input、swipe、keyevent、wait、keyboard）、`flutter`、`webview`、`ios`、`web`、`diagnostics`、`advanced`（`batch`、端口转发）。
+MCP 命令域：`core`（`status`、`tree`、`uia-tree`、`screenshot`、`logs`、`network`、`state`、`events`）、`app`（安装、清数据、启动、freeze/thaw、权限、appops）、`action`（tap、input、swipe、keyevent、wait、keyboard）、`flutter`、`webview`、`ios`、`web`、`diagnostics`、`advanced`（`intent`、`batch`、`execution`、端口转发）。
 
-默认 MCP surface 是 compact：先调用 `capabilities` 发现 domain、command 和 options，再调用 `run` 执行选定命令。
+MCP 只有 `capabilities` 和 `run`：先用 `capabilities` 发现 domain、command 和 options，再用 `run` 执行选定命令。高层命令名只是 canonical operation 协议内的语法，不是并行工具或另一套入口。
 
 ## 解决的问题
 
@@ -45,7 +45,7 @@ android/ai-app-bridge-gradle-plugin   Debug 构建插桩插件
 ios/ai-app-bridge-ios                 iOS Swift runtime SDK
 flutter/ai_app_bridge_flutter         Flutter 插件
 web/ai-app-bridge-web                 桌面 Web Bridge session 的浏览器 SDK
-desktop/ai-app-bridge-cli             Node CLI 和 MCP stdio server
+desktop/ai-app-bridge-cli             桌面 MCP provider 和内部命令 adapter
 examples/android-native-sample        干净的 Android 示例应用
 examples/ios-native-sample            用于 runtime 安装验证的干净 iOS 示例应用
 docs                                  设计、集成和测试文档
@@ -63,11 +63,12 @@ docs                                  设计、集成和测试文档
 - Flutter H5 操作和 DOM 快照，通过 Dart 层 H5 adapter 暴露
 - 桌面 Web Bridge session，通过浏览器 SDK 暴露 DOM/log/network/state/event 证据和白名单页面命令
 - 日志、网络请求、状态和事件缓冲区，支持 `sinceId` / `sinceMs` 增量读取
-- Host 侧 mmap + SQLite WAL 事实缓存，按数据流限额、持久化 action/证据关联并支持不透明游标
+- Host、Android、iOS 和 Flutter-iOS segmented mmap FactStore，按分区独立限额、持久化 action/证据关联并支持不透明游标
 - 原生、Flutter 和 Web 的 UI 变化/动画批次观察，记录 changed/stable 事件
-- 目标连接复用、同目标动作串行、幂等 request id 和加法式结构化反馈
+- 目标连接复用、同目标动作串行、幂等 request id 和必需的结构化反馈
+- 可观测 Intent/Script operation，支持运行中进度、agent 决策、安全点 pause/resume、cancel 和基于 FactStore 的介入
 - Debug Gradle 插件支持 OkHttp HTTP 自动捕获
-- Node CLI / MCP stdio server，方便 AI 工具接入运行时能力
+- 桌面 MCP stdio provider，方便 AI 工具接入运行时能力
 
 UI 观察会有界记录语义/渲染变化批次、焦点和输入元数据、对话框/窗口/路由以及稳定点；它不是持续录像或逐帧截图。需要完整视觉状态时，Agent 再按需读取 tree 和 screenshot。
 
@@ -97,6 +98,21 @@ dependencies {
 
 Runtime SDK 会在 debuggable Android 应用中通过 init provider 自动启动。
 Android runtime 支持 `minSdk 19+`。
+
+对于未接入 runtime、系统弹窗或跨 App 页面，桌面 provider 会按需使用
+UiAutomator2。发布的桌面 npm 包已经内置匹配版本的 UiAutomator2 server
+依赖，并在首次需要时通过 ADB 校验、安装和复用两个独立的 Android test
+package；它们没有 LAUNCHER Activity，因此不会在桌面生成图标。已授权的 ADB
+连接通常可以静默安装，但部分 OEM 的“USB 安装”或安全扫描策略仍可能要求用户
+首次确认。这个 test runner 不能合并进普通目标 App 的 runtime SDK：Android 的
+跨 App instrumentation 需要独立 package 身份；目标 App 内的 runtime SDK 负责
+毫秒级的进程内语义树，UiAutomator2 只补充黑盒/系统级 UI。
+
+ADB shell 超时后的 transport reconnect 默认关闭，因为 reconnect 会让同一设备上
+现有的端口转发和 warm provider session 全部失效。`page-summary` 及显式开启的后台
+observer 属于只读观察，即使单个证据源超时也只会降级/失败，不会重置 transport。
+只有确实需要主动恢复时，才应通过 CLI 的 `--adb-timeout-recovery true` 或环境变量
+`AI_APP_BRIDGE_ADB_TIMEOUT_RECOVERY=true` 显式开启。
 
 可选的 OkHttp 自动捕获由 debug Gradle 插件提供：
 
@@ -152,15 +168,9 @@ AiAppBridge.shared.start(appName: "your_ios_app")
 #endif
 ```
 
-安装桌面 CLI，并检查完整 iOS 控制栈：
+安装并配置桌面 MCP provider，通过 `capabilities` 发现 `ios-doctor` 和 `ios-setup`，再通过 `run` 执行。
 
-```bash
-npm install -g @mobileaidev/ai-app-bridge
-ai-app-bridge ios-doctor --device-id <device-or-udid> --bundle-id <ios.bundle.id>
-ai-app-bridge ios-setup --device-id <device-or-udid> --bundle-id <ios.bundle.id> --team-id <APPLE_TEAM_ID> --start-wda
-```
-
-iOS 完整控制需要 Xcode、已信任且解锁的真机、已开启 Developer Mode、App 内 debug runtime，以及已签名并可访问的 WebDriverAgent/XCUITest。CLI 内置 `appium-webdriveragent`，可通过 `ios-setup --start-wda --team-id <APPLE_TEAM_ID>` 自动启动，并默认使用唯一的 WDA bundle id；需要时可用 `--wda-bundle-id` 覆盖。真机上后续命令应复用 setup 返回的 WDA URL，它可能是 CoreDevice tunnel，例如 `http://[fdxx::1]:8100`，不一定是 `127.0.0.1`。
+iOS 完整控制需要 Xcode、已信任且解锁的真机、已开启 Developer Mode、App 内 debug runtime，以及已签名并可访问的 WebDriverAgent/XCUITest。桌面 provider 内置 `appium-webdriveragent`，可由 `ios-setup` 使用 `teamId` 和 `startWda` 启动，并默认使用唯一的 WDA bundle id；需要时可指定 `wdaBundleId`。WDA 与 Android UiAutomator2 test runner 一样是独立的测试 Runner，不能嵌入普通 App SDK 后获得跨 App 控制；真机首次部署可能涉及签名、Developer Mode 或信任确认。真机上后续命令应复用 setup 返回的 WDA URL，它可能是 CoreDevice tunnel，例如 `http://[fdxx::1]:8100`，不一定是 `127.0.0.1`。
 
 ## Flutter 快速接入
 
@@ -201,6 +211,10 @@ AiAppBridge.instance.registerH5Adapter(
 ```
 
 ## 连接 AI Agent
+
+每个正常对象结果都带 `_feedback`，且不能关闭。`auto` 返回即时机械证据，`full` 可额外等待关联 UI 证据；只有 agent 能判断这些事实是否满足业务目标。Intent、Script 和 `install-apk` 这类高层代理在 `managed` 与 `autonomous` 模式下都是可观测 operation，运行中可通过 `execution` 查询或控制。
+
+Segmented mmap 是唯一权威事实 payload store。Host SQLite 只是独立 1 GiB、可从 mmap 重建的查询投影，不保存权威 payload，也不与 mmap 共享配额或淘汰。
 
 ### 给 AI agent / 模型客户端的强制使用说明
 

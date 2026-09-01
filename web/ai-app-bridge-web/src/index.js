@@ -5,7 +5,28 @@
   }
   root.AiAppBridgeWeb = factory();
 }(typeof globalThis !== 'undefined' ? globalThis : this, function factory() {
-  const defaultControlSelector = 'a,button,input,textarea,select,[role],[onclick],[aria-label]';
+  const defaultControlSelector = [
+    'a',
+    'button',
+    'input',
+    'textarea',
+    'select',
+    'ion-button',
+    'ion-tab-button',
+    'ion-item[button]',
+    'ion-item[href]',
+    'ion-accordion > ion-item[slot="header"]',
+    '[role="button"]',
+    '[role="link"]',
+    '[role="tab"]',
+    '[role="checkbox"]',
+    '[role="radio"]',
+    '[role="switch"]',
+    '[role="option"]',
+    '[role="menuitem"]',
+    '[onclick]',
+    '[aria-label]',
+  ].join(',');
   const dialogLikeSelector = 'dialog,[role="dialog"],[role="alertdialog"],[aria-modal="true"]';
   const maxCaptureText = 12000;
 
@@ -143,8 +164,8 @@
         item: {
           source: 'web-sdk',
           timestampMs: Date.now(),
-          url: locationHref(),
-          route: locationPath(),
+          url: redactNetworkUrl(locationHref()),
+          route: redactRoute(locationPath()),
           ...item,
         },
       });
@@ -161,20 +182,31 @@
     }
 
     function recordNetwork(record) {
+      const projected = projectNetworkRecord(record || {});
       capture('network', {
-        method: record.method || 'GET',
-        url: record.url || '',
-        statusCode: record.statusCode === undefined ? -1 : record.statusCode,
-        durationMs: record.durationMs === undefined ? -1 : record.durationMs,
-        requestHeaders: record.requestHeaders,
-        responseHeaders: record.responseHeaders,
-        requestBody: trimText(record.requestBody),
-        responseBody: trimText(record.responseBody),
-        error: record.error,
-        // The SDK has not inspected or rewritten arbitrary network payloads.
-        // A caller that supplies an already-sanitized record may opt in.
-        redacted: record.redacted === true,
-        source: record.source || 'web-sdk',
+        method: projected.method || 'GET',
+        url: projected.url || '',
+        statusCode: projected.statusCode === undefined ? -1 : projected.statusCode,
+        durationMs: projected.durationMs === undefined ? -1 : projected.durationMs,
+        requestHeaders: projected.requestHeaders,
+        responseHeaders: projected.responseHeaders,
+        ...(Object.prototype.hasOwnProperty.call(projected, 'requestBody')
+          ? { requestBody: projected.requestBody }
+          : {}),
+        ...(Object.prototype.hasOwnProperty.call(projected, 'responseBody')
+          ? { responseBody: projected.responseBody }
+          : {}),
+        ...(projected.requestBodyOmitted
+          ? { requestBodyOmitted: true, requestBodyBytes: projected.requestBodyBytes }
+          : {}),
+        ...(projected.responseBodyOmitted
+          ? { responseBodyOmitted: true, responseBodyBytes: projected.responseBodyBytes }
+          : {}),
+        error: projected.error,
+        redacted: true,
+        sourceRedacted: projected.sourceRedacted,
+        redactionPolicyVersion: 1,
+        source: projected.source || 'web-sdk',
       });
     }
 
@@ -298,8 +330,14 @@
     }
     const selector = options.selector || defaultControlSelector;
     const maxControls = Number(options.maxControls || 200);
+    const surfaceGraph = buildSurfaceGraph(doc);
+    const activeSurface = selectActiveSurface(surfaceGraph);
     const controls = [];
-    const elements = Array.prototype.slice.call(doc.querySelectorAll(selector), 0, maxControls);
+    const candidates = collectElementsAcrossOpenRoots(doc, selector);
+    const elements = candidates
+      .filter((element) => options.includeHidden === true || isElementVisible(element))
+      .filter((element) => elementBelongsToSurface(element, activeSurface))
+      .slice(0, maxControls);
     elements.forEach((element, index) => {
       const sensitive = isSensitiveInput(element);
       const elementValue = text(element.value);
@@ -322,6 +360,9 @@
         ...(sensitive ? { valueLength: elementValue.length } : {}),
         href: trimText(element.href, 500),
         disabled: Boolean(element.disabled),
+        visible: isElementVisible(element),
+        interactable: isElementInteractable(element),
+        surfaceId: activeSurface.id,
         bounds: bounds(element),
       });
     });
@@ -333,20 +374,29 @@
       bodyText: trimText(doc.body && doc.body.innerText, 20000),
       controls,
       controlCount: controls.length,
+      scannedControlCount: candidates.length,
+      activeSurface: publicSurface(activeSurface),
+      surfaces: surfaceGraph.map(publicSurface),
       updatedAtMs: Date.now(),
     };
   }
 
   function clickElement(args = {}) {
-    const element = findElement(args);
-    if (!element) return { ok: false, error: 'element_not_found' };
+    const resolution = resolveElement(args);
+    if (!resolution.ok) return resolution;
+    const element = resolution.element;
     element.click();
-    return { ok: true, target: uiTarget(element) };
+    return {
+      ok: true,
+      target: uiTarget(element),
+      resolver: resolution.receipt,
+    };
   }
 
   function inputElement(args = {}) {
-    const element = findElement(args);
-    if (!element) return { ok: false, error: 'element_not_found' };
+    const resolution = resolveElement(args);
+    if (!resolution.ok) return resolution;
+    const element = resolution.element;
     const value = args.value === undefined ? '' : String(args.value);
     element.focus && element.focus();
     element.value = value;
@@ -356,6 +406,7 @@
       ok: true,
       sensitive,
       valueLength: value.length,
+      resolver: resolution.receipt,
       ...(sensitive ? {} : { value }),
     };
   }
@@ -400,13 +451,86 @@
   }
 
   function findElement(args = {}) {
+    const resolution = resolveElement(args);
+    return resolution.ok ? resolution.element : null;
+  }
+
+  function resolveElement(args = {}) {
     const doc = args.document || globalValue('document');
-    if (!doc) return null;
-    if (args.selector) return doc.querySelector(args.selector);
+    if (!doc) return { ok: false, error: 'document_unavailable' };
+    const surfaceGraph = buildSurfaceGraph(doc);
+    const activeSurface = selectActiveSurface(surfaceGraph);
+    if (args.selector) {
+      const collected = collectElementsAcrossOpenRoots(doc, args.selector);
+      if (collected.length === 0 && typeof doc.querySelector === 'function') {
+        try {
+          const direct = doc.querySelector(args.selector);
+          if (direct) collected.push(direct);
+        } catch (_) {
+          // Invalid selectors are reported as element_not_found below.
+        }
+      }
+      const matches = collected.filter((element) => isElementInteractable(element));
+      const allowed = args.allowBackground === true
+        ? matches
+        : matches.filter((element) => elementBelongsToSurface(element, activeSurface));
+      if (allowed.length === 0) {
+        return {
+          ok: false,
+          error: matches.length > 0 ? 'blocked_by_active_surface' : 'element_not_found',
+          selector: String(args.selector),
+          candidateCount: matches.length,
+          activeSurface: publicSurface(activeSurface),
+        };
+      }
+      if (allowed.length > 1) {
+        return ambiguousResolution(allowed, activeSurface, 'selector');
+      }
+      return successfulResolution(allowed[0], activeSurface, 'selector', allowed.length);
+    }
     const targetText = args.targetText === undefined ? '' : String(args.targetText);
-    if (!targetText) return null;
-    const elements = Array.prototype.slice.call(doc.querySelectorAll(defaultControlSelector), 0, 500);
-    return elements.find((element) => elementMatchesText(element, targetText, Boolean(args.exact))) || null;
+    if (!targetText) return { ok: false, error: 'target_required' };
+    const allVisible = collectElementsAcrossOpenRoots(doc, defaultControlSelector)
+      .filter((element) => isElementInteractable(element));
+    const visible = args.allowBackground === true
+      ? allVisible
+      : allVisible.filter((element) => elementBelongsToSurface(element, activeSurface));
+    const exactMatches = visible.filter((element) => elementMatchesText(element, targetText, true));
+    const candidates = Boolean(args.exact) || exactMatches.length > 0
+      ? exactMatches
+      : visible.filter((element) => elementMatchesText(element, targetText, false));
+    if (candidates.length === 0) {
+      const blockedExact = allVisible.filter((element) => elementMatchesText(element, targetText, true));
+      const blocked = Boolean(args.exact) || blockedExact.length > 0
+        ? blockedExact
+        : allVisible.filter((element) => elementMatchesText(element, targetText, false));
+      if (args.allowBackground !== true && blocked.length > 0 && activeSurface.kind !== 'document') {
+        return {
+          ok: false,
+          error: 'blocked_by_active_surface',
+          targetText,
+          candidateCount: blocked.length,
+          candidates: blocked.slice(0, 20).map(uiTarget),
+          activeSurface: publicSurface(activeSurface),
+        };
+      }
+      return {
+        ok: false,
+        error: 'element_not_found',
+        targetText,
+        candidateCount: 0,
+        activeSurface: publicSurface(activeSurface),
+      };
+    }
+    if (candidates.length > 1) {
+      return ambiguousResolution(candidates, activeSurface, exactMatches.length > 0 ? 'exact-name' : 'contains-name');
+    }
+    return successfulResolution(
+      candidates[0],
+      activeSurface,
+      exactMatches.length > 0 ? 'exact-name' : 'contains-name',
+      candidates.length,
+    );
   }
 
   function elementMatchesText(element, targetText, exact) {
@@ -414,13 +538,203 @@
       element.innerText,
       element.value,
       element.title,
-      element.id,
-      attr(element, 'name'),
-      attr(element, 'role'),
       attr(element, 'aria-label'),
       attr(element, 'placeholder'),
-    ].map((value) => text(value)).filter(Boolean);
-    return values.some((value) => exact ? value === targetText : value.includes(targetText));
+    ].map((value) => text(value).trim()).filter(Boolean);
+    const expected = targetText.trim();
+    return values.some((value) => exact ? value === expected : value.includes(expected));
+  }
+
+  function successfulResolution(element, activeSurface, strategy, candidateCount) {
+    return {
+      ok: true,
+      element,
+      receipt: {
+        strategy,
+        candidateCount,
+        chosen: uiTarget(element),
+        visible: isElementVisible(element),
+        interactable: isElementInteractable(element),
+        activeSurface: publicSurface(activeSurface),
+      },
+    };
+  }
+
+  function ambiguousResolution(elements, activeSurface, strategy) {
+    return {
+      ok: false,
+      error: 'ambiguous_target',
+      strategy,
+      candidateCount: elements.length,
+      candidates: elements.slice(0, 20).map(uiTarget),
+      activeSurface: publicSurface(activeSurface),
+    };
+  }
+
+  function collectElementsAcrossOpenRoots(doc, selector) {
+    const roots = collectOpenRoots(doc);
+    const found = [];
+    const seen = new Set();
+    for (const root of roots) {
+      for (const element of queryElements(root, selector)) {
+        if (seen.has(element)) continue;
+        seen.add(element);
+        found.push(element);
+      }
+    }
+    return found;
+  }
+
+  function collectOpenRoots(doc) {
+    const roots = [doc];
+    const seen = new Set(roots);
+    for (let index = 0; index < roots.length; index += 1) {
+      const root = roots[index];
+      for (const element of queryElements(root, '*')) {
+        const shadowRoot = element && element.shadowRoot;
+        if (!shadowRoot || seen.has(shadowRoot) || typeof shadowRoot.querySelectorAll !== 'function') continue;
+        seen.add(shadowRoot);
+        roots.push(shadowRoot);
+      }
+    }
+    return roots;
+  }
+
+  function buildSurfaceGraph(doc) {
+    const surfaces = [{ id: 'document:main', kind: 'document', root: doc, active: true, opaque: false }];
+    const elements = collectElementsAcrossOpenRoots(doc, '*');
+    let shadowIndex = 0;
+    let pageIndex = 0;
+    let dialogIndex = 0;
+    let iframeIndex = 0;
+    for (const element of elements) {
+      if (element.shadowRoot && typeof element.shadowRoot.querySelectorAll === 'function') {
+        shadowIndex += 1;
+        surfaces.push({
+          id: `shadow:${text(element.id) || shadowIndex}`,
+          kind: 'shadow-root',
+          root: element.shadowRoot,
+          host: element,
+          active: isElementVisible(element),
+          opaque: false,
+        });
+      }
+      if (isIonicPageElement(element)) {
+        pageIndex += 1;
+        surfaces.push({
+          id: `ionic-page:${text(element.id) || pageIndex}`,
+          kind: 'ionic-page',
+          root: element,
+          active: isElementVisible(element) && !hasClassToken(element, 'ion-page-hidden'),
+          opaque: false,
+        });
+      }
+      if (isDialogLike(element)) {
+        dialogIndex += 1;
+        surfaces.push({
+          id: `dialog:${text(element.id) || dialogIndex}`,
+          kind: 'dialog',
+          root: element,
+          active: isDialogActive(element) && isElementVisible(element),
+          opaque: false,
+        });
+      }
+      if (text(element.tagName).toLowerCase() === 'iframe') {
+        iframeIndex += 1;
+        let frameDocument = null;
+        try {
+          frameDocument = element.contentDocument || null;
+        } catch (_) {
+          frameDocument = null;
+        }
+        surfaces.push({
+          id: `iframe:${text(element.id) || iframeIndex}`,
+          kind: 'iframe',
+          root: frameDocument || element,
+          active: isElementVisible(element),
+          opaque: !frameDocument,
+          url: trimText(element.src || attr(element, 'src'), 500),
+        });
+      }
+    }
+    return surfaces;
+  }
+
+  function selectActiveSurface(surfaces) {
+    const activeDialogs = surfaces.filter((surface) => surface.kind === 'dialog' && surface.active);
+    if (activeDialogs.length > 0) return activeDialogs.at(-1);
+    const activePages = surfaces.filter((surface) => surface.kind === 'ionic-page' && surface.active);
+    if (activePages.length > 0) return activePages.at(-1);
+    return surfaces[0];
+  }
+
+  function elementBelongsToSurface(element, surface) {
+    if (!surface || surface.kind === 'document') return true;
+    if (surface.root === element) return true;
+    if (surface.root && elementBelongsToComposedSubtree(element, surface.root)) return true;
+    const rootNode = surface.root && typeof surface.root.getRootNode === 'function'
+      ? surface.root.getRootNode()
+      : null;
+    const shadowHost = rootNode && rootNode.host;
+    if (shadowHost && elementBelongsToComposedSubtree(element, shadowHost)) return true;
+    if (surface.kind === 'shadow-root' && element && typeof element.getRootNode === 'function') {
+      return element.getRootNode() === surface.root;
+    }
+    return false;
+  }
+
+  function elementBelongsToComposedSubtree(element, container) {
+    let current = element;
+    const seen = new Set();
+    while (current && !seen.has(current)) {
+      seen.add(current);
+      if (current === container) return true;
+      if (typeof container.contains === 'function' && container.contains(current)) return true;
+      const currentRoot = typeof current.getRootNode === 'function' ? current.getRootNode() : null;
+      if (currentRoot && currentRoot.host) {
+        current = currentRoot.host;
+        continue;
+      }
+      current = current.parentElement || null;
+    }
+    return false;
+  }
+
+  function publicSurface(surface) {
+    return {
+      id: surface.id,
+      kind: surface.kind,
+      active: Boolean(surface.active),
+      opaque: Boolean(surface.opaque),
+      ...(surface.url ? { url: surface.url } : {}),
+      ...(surface.opaque ? { capabilityGap: 'opaque_surface' } : {}),
+    };
+  }
+
+  function isElementVisible(element) {
+    if (!element || element.hidden || attr(element, 'aria-hidden').toLowerCase() === 'true') return false;
+    if (hasClassToken(element, 'ion-page-hidden')) return false;
+    const style = attr(element, 'style').toLowerCase();
+    if (/display\s*:\s*none|visibility\s*:\s*hidden/.test(style)) return false;
+    const rect = bounds(element);
+    return rect.width > 0 && rect.height > 0;
+  }
+
+  function isElementInteractable(element) {
+    return isElementVisible(element)
+      && !Boolean(element && element.disabled)
+      && attr(element, 'aria-disabled').toLowerCase() !== 'true';
+  }
+
+  function hasClassToken(element, token) {
+    return attr(element, 'class').split(/\s+/).includes(token);
+  }
+
+  function isIonicPageElement(element) {
+    const tag = text(element && element.tagName).toLowerCase();
+    if (tag === 'ion-page') return true;
+    if (!hasClassToken(element, 'ion-page')) return false;
+    return !['ion-app', 'ion-nav', 'ion-router-outlet'].includes(tag);
   }
 
   function installConsoleCapture(state, recordLog) {
@@ -519,6 +833,15 @@
       const meta = this.__aiAppBridge || {};
       const startedAtMs = Date.now();
       this.addEventListener('loadend', () => {
+        const responseType = text(this.responseType).toLowerCase();
+        let responseBody;
+        if (!responseType || responseType === 'text') {
+          try {
+            responseBody = trimText(this.responseText);
+          } catch (_) {
+            responseBody = undefined;
+          }
+        }
         recordNetwork({
           source: 'xhr-auto',
           method: meta.method || 'GET',
@@ -526,7 +849,7 @@
           statusCode: this.status,
           durationMs: Date.now() - startedAtMs,
           requestBody: trimText(body),
-          responseBody: trimText(this.responseText),
+          ...(responseBody === undefined ? {} : { responseBody }),
         });
       });
       return originalSend.apply(this, arguments);
@@ -555,9 +878,22 @@
     let domFingerprint = fingerprintDom(doc, win, options, fingerprintSalt);
     domFingerprint.ref = `ui-fp-${++fingerprintSequence}`;
     const dialogStates = new Map();
-    for (const dialog of queryElements(doc, dialogLikeSelector)) {
+    for (const dialog of collectElementsAcrossOpenRoots(doc, dialogLikeSelector)) {
       dialogStates.set(dialog, isDialogActive(dialog));
     }
+    const mutationOptions = {
+      subtree: true,
+      childList: true,
+      attributes: true,
+      characterData: true,
+    };
+    const observedMutationRoots = new Set();
+    let mutationObserver = null;
+    const observeMutationRoot = (root) => {
+      if (!mutationObserver || !root || observedMutationRoots.has(root)) return;
+      mutationObserver.observe(root, mutationOptions);
+      observedMutationRoots.add(root);
+    };
 
     const scheduleFlush = () => {
       if (timer === null) timer = setTimeout(flush, debounceMs);
@@ -639,6 +975,11 @@
     const onHashChange = () => onRoute('hashchange');
     const onMutations = (records) => {
       if (!state.started) return;
+      for (const record of Array.prototype.slice.call(records || [])) {
+        for (const node of Array.prototype.slice.call(record.addedNodes || [])) {
+          for (const root of openShadowRootsFromNodes([node])) observeMutationRoot(root);
+        }
+      }
       const previousFingerprint = domFingerprint;
       const nextFingerprint = fingerprintDom(doc, win, options, fingerprintSalt);
       const fingerprintChanged = previousFingerprint.hash !== nextFingerprint.hash;
@@ -698,15 +1039,10 @@
     const MutationObserverCtor = options.MutationObserver
       || (win && win.MutationObserver)
       || globalValue('MutationObserver');
-    let mutationObserver = null;
     if (typeof MutationObserverCtor === 'function' && (doc.documentElement || doc.body)) {
       mutationObserver = new MutationObserverCtor(onMutations);
-      mutationObserver.observe(doc.documentElement || doc.body, {
-        subtree: true,
-        childList: true,
-        attributes: true,
-        characterData: true,
-      });
+      observeMutationRoot(doc.documentElement || doc.body);
+      for (const root of collectOpenRoots(doc).slice(1)) observeMutationRoot(root);
     }
 
     doc.addEventListener('click', onClick, true);
@@ -740,9 +1076,9 @@
   function fingerprintDom(doc, win, options, salt) {
     const maxElements = positiveInteger(options.maxFingerprintElements, 200);
     const maxText = positiveInteger(options.maxFingerprintText, 2000);
-    const elements = queryElements(doc, '*').slice(0, maxElements);
-    const controls = queryElements(doc, defaultControlSelector);
-    const dialogs = queryElements(doc, dialogLikeSelector);
+    const elements = collectElementsAcrossOpenRoots(doc, '*').slice(0, maxElements);
+    const controls = collectElementsAcrossOpenRoots(doc, defaultControlSelector);
+    const dialogs = collectElementsAcrossOpenRoots(doc, dialogLikeSelector);
     const activeDialogCount = dialogs.filter(isDialogActive).length;
     const bodyTextValue = text(doc && doc.body && doc.body.innerText);
     const structure = elements.map((element) => [
@@ -852,9 +1188,33 @@
       if (typeof node.querySelectorAll === 'function') {
         for (const child of queryElements(node, dialogLikeSelector)) visit(child);
       }
+      if (node.shadowRoot && typeof node.shadowRoot.querySelectorAll === 'function') {
+        for (const child of queryElements(node.shadowRoot, dialogLikeSelector)) visit(child);
+      }
     };
     for (const node of nodes || []) visit(node);
     return found;
+  }
+
+  function openShadowRootsFromNodes(nodes) {
+    const roots = [];
+    const seenNodes = new Set();
+    const seenRoots = new Set();
+    const visit = (node) => {
+      if (!node || seenNodes.has(node)) return;
+      seenNodes.add(node);
+      const shadowRoot = node.shadowRoot;
+      if (shadowRoot && typeof shadowRoot.querySelectorAll === 'function' && !seenRoots.has(shadowRoot)) {
+        seenRoots.add(shadowRoot);
+        roots.push(shadowRoot);
+        for (const child of queryElements(shadowRoot, '*')) visit(child);
+      }
+      if (typeof node.querySelectorAll === 'function') {
+        for (const child of queryElements(node, '*')) visit(child);
+      }
+    };
+    for (const node of nodes || []) visit(node);
+    return roots;
   }
 
   function detectDialogTransitions(records, dialogStates) {
@@ -904,6 +1264,7 @@
 
   function isDialogActive(element) {
     if (!element || element.hidden || attr(element, 'aria-hidden').toLowerCase() === 'true') return false;
+    if (typeof element.isConnected === 'boolean' && !element.isConnected) return false;
     const style = attr(element, 'style').toLowerCase();
     if (/display\s*:\s*none|visibility\s*:\s*hidden/.test(style)) return false;
     if (text(element.tagName).toLowerCase() === 'dialog' && typeof element.open === 'boolean') {
@@ -975,7 +1336,7 @@
 
   function routeFromLocation(location) {
     if (!location) return '';
-    return `${location.pathname || ''}${location.search || ''}${location.hash || ''}`;
+    return redactRoute(`${location.pathname || ''}${location.search || ''}${location.hash || ''}`);
   }
 
   function withToken(endpoint, token) {
@@ -1050,6 +1411,103 @@
   function trimText(value, max = maxCaptureText) {
     const raw = text(value);
     return raw.length > max ? raw.slice(0, max) : raw;
+  }
+
+  function projectNetworkRecord(record) {
+    const sourceRedacted = record.redacted === true;
+    const projected = {
+      ...record,
+      sourceRedacted,
+      url: redactNetworkUrl(record.url),
+      requestHeaders: redactNetworkHeaders(record.requestHeaders),
+      responseHeaders: redactNetworkHeaders(record.responseHeaders),
+    };
+    for (const key of ['requestBody', 'responseBody']) {
+      if (!Object.prototype.hasOwnProperty.call(record, key)) continue;
+      if (sourceRedacted) {
+        projected[key] = trimText(record[key]);
+      } else {
+        delete projected[key];
+        projected[`${key}Bytes`] = networkBodyBytes(record[key]);
+        projected[`${key}Omitted`] = true;
+      }
+    }
+    return projected;
+  }
+
+  function redactNetworkHeaders(headers) {
+    if (!headers || typeof headers !== 'object') return headers;
+    const projected = {};
+    for (const [name, value] of Object.entries(headers)) {
+      projected[name] = isSensitiveNetworkName(name) ? '[REDACTED]' : trimText(value, 2_000);
+    }
+    return projected;
+  }
+
+  function redactNetworkUrl(value) {
+    const raw = text(value);
+    if (!raw) return '';
+    try {
+      const url = new URL(raw, locationHref() || 'http://127.0.0.1');
+      url.pathname = redactSensitivePath(url.pathname);
+      for (const name of [...url.searchParams.keys()]) {
+        if (isSensitiveNetworkName(name)) url.searchParams.set(name, '[REDACTED]');
+      }
+      url.hash = redactSensitiveAssignments(url.hash);
+      return url.toString();
+    } catch (_) {
+      return redactSensitiveAssignments(redactSensitivePath(raw));
+    }
+  }
+
+  function redactRoute(value) {
+    const raw = text(value);
+    if (!raw) return '';
+    try {
+      const url = new URL(raw, 'http://ai-app-bridge.invalid');
+      for (const name of [...url.searchParams.keys()]) {
+        if (isSensitiveNetworkName(name)) url.searchParams.set(name, '[REDACTED]');
+      }
+      return `${url.pathname}${url.search}${redactSensitiveAssignments(url.hash)}`;
+    } catch (_) {
+      return redactSensitiveAssignments(raw);
+    }
+  }
+
+  function redactSensitiveAssignments(value) {
+    return text(value).replace(
+      /([?#&](?:token|access_token|refresh_token|id_token|password|secret|api_key|session|code)=)[^&#]*/gi,
+      '$1[REDACTED]',
+    );
+  }
+
+  function redactSensitivePath(value) {
+    return text(value).replace(
+      /(\/tokenpluginfile\.php\/)[^/]+/gi,
+      '$1[REDACTED]',
+    );
+  }
+
+  function isSensitiveNetworkName(value) {
+    const normalized = text(value).toLowerCase().replace(/[^a-z0-9]/g, '');
+    return normalized === 'authorization'
+      || normalized === 'proxyauthorization'
+      || normalized === 'cookie'
+      || normalized === 'setcookie'
+      || normalized === 'password'
+      || normalized === 'passcode'
+      || normalized === 'apikey'
+      || normalized.endsWith('secret')
+      || normalized.endsWith('token')
+      || normalized === 'session'
+      || normalized === 'code';
+  }
+
+  function networkBodyBytes(value) {
+    if (value === undefined || value === null) return 0;
+    const encoded = typeof value === 'string' ? value : stringifyValue(value);
+    if (typeof TextEncoder === 'function') return new TextEncoder().encode(encoded).byteLength;
+    return unescape(encodeURIComponent(encoded)).length;
   }
 
   function text(value) {

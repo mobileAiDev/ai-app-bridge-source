@@ -12,33 +12,60 @@
     "url": "https://github.com/mobileAiDev/ai-app-bridge/issues"
   },
   "bin": {
-    "ai-app-bridge": "bin/ai-app-bridge.js",
     "ai-app-bridge-mcp": "bin/mcp-server.js"
   },
   "files": [
     "bin/ai-app-bridge.js",
+    "bin/android-install-intent.js",
+    "bin/android-uia2-provider.js",
+    "bin/android-ui-task-intent.js",
+    "bin/android-uia-xml.js",
     "bin/artifact-paths.js",
+    "bin/batch-executor.js",
     "bin/connection-cache.js",
-    "bin/fact-cache.js",
+    "bin/execution-checkpoint-store.js",
+    "bin/execution-core.js",
+    "bin/execution-ledger.js",
+    "bin/execution-session.js",
+    "bin/managed-execution.js",
+    "bin/execution-recipe.js",
+    "bin/intent-runtime.js",
+    "bin/memory-segment-index.js",
+    "bin/mmap-scan-index.js",
+    "bin/fact-codec.js",
     "bin/fact-recorder.js",
+    "bin/fact-store.js",
     "bin/feedback-probe.js",
     "bin/mcp-server.js",
     "bin/observation-collector.js",
+    "bin/segment-index.js",
+    "bin/segmented-fact-store.js",
+    "bin/screenshot-frame-comparison.js",
     "bin/ios-provider.js",
-    "bin/target-execution.js",
+    "bin/target-identity.js",
+    "bin/ui-observation-summary.js",
     "bin/web-provider.js",
     "skills/ai-app-bridge-use",
     "README.md"
   ],
   "scripts": {
-    "check": "node -c bin/ai-app-bridge.js && node -c bin/mcp-server.js && node -c bin/ios-provider.js && node --test",
-    "test": "node --test"
+    "check": "node -c bin/ai-app-bridge.js && node -c bin/android-install-intent.js && node -c bin/android-uia2-provider.js && node -c bin/android-ui-task-intent.js && node -c bin/execution-checkpoint-store.js && node -c bin/execution-core.js && node -c bin/execution-session.js && node -c bin/managed-execution.js && node -c bin/intent-runtime.js && node -c bin/mcp-server.js && node -c bin/ios-provider.js && node --test",
+    "test": "node --test",
+    "test:package-release": "node test-release/package-gate.js"
   },
   "license": "Apache-2.0",
   "dependencies": {
+    "appium-uiautomator2-server": "10.6.2",
     "appium-webdriveragent": "^14.1.1",
+    "sharp": "^0.34.5",
     "ws": "^8.18.0"
   },
+  "optionalDependencies": {
+    "@mobileaidev/segmented-fact-store-native": "file:../../native/segmented-fact-store"
+  },
+  "bundleDependencies": [
+    "@mobileaidev/segmented-fact-store-native"
+  ],
   "publishConfig": {
     "access": "public"
   }

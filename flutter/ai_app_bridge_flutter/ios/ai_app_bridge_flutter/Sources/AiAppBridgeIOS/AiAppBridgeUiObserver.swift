@@ -4,11 +4,19 @@ import UIKit
 
 final class AiAppBridgeUiObserver: NSObject {
     typealias EventSink = (_ category: String, _ name: String, _ data: [String: Any]) -> Void
+    typealias FactBuilder = (
+        _ category: String,
+        _ name: String,
+        _ data: [String: Any]
+    ) -> SanitizedFactPayload?
+    typealias FactSink = (_ payload: SanitizedFactPayload) -> Void
 
     private let maxFramesPerSecond = 10
     private let maxSampledNodes = 240
     private let maxChangedComponents = 12
     private let eventSink: EventSink
+    private let factBuilder: FactBuilder
+    private let factSink: FactSink
     private var stateMachine = UiObservationStateMachine()
     private var displayLink: CADisplayLink?
     private var notificationTokens: [NSObjectProtocol] = []
@@ -17,8 +25,14 @@ final class AiAppBridgeUiObserver: NSObject {
     private var lastSampleUptimeMs: Int64 = 0
     private(set) var isStarted = false
 
-    init(eventSink: @escaping EventSink) {
+    init(
+        eventSink: @escaping EventSink,
+        factBuilder: @escaping FactBuilder = { _, _, _ in nil },
+        factSink: @escaping FactSink = { _ in }
+    ) {
         self.eventSink = eventSink
+        self.factBuilder = factBuilder
+        self.factSink = factSink
         super.init()
     }
 
@@ -41,7 +55,7 @@ final class AiAppBridgeUiObserver: NSObject {
         link.add(to: .main, forMode: .common)
         displayLink = link
 
-        eventSink("ui", "ui.observer.started", [
+        emit("ui", "ui.observer.started", [
             "maxFramesPerSecond": maxFramesPerSecond,
             "maxSampledNodes": maxSampledNodes,
             "maxChangedComponents": maxChangedComponents,
@@ -109,10 +123,10 @@ final class AiAppBridgeUiObserver: NSObject {
             data["renderChanged"] = changes.channels.renderChanged
             data["renderOnly"] = changes.channels.renderChanged && !changes.channels.semanticChanged
             lastEmittedSnapshot = snapshot
-            eventSink("ui", "ui.changed", data)
+            emit("ui", "ui.changed", data)
         } else {
             data["stableForMs"] = emission.stableForMs
-            eventSink("ui", "ui.stable", data)
+            emit("ui", "ui.stable", data)
         }
     }
 
@@ -166,7 +180,7 @@ final class AiAppBridgeUiObserver: NSObject {
     }
 
     private func recordLifecycle(phase: String) {
-        eventSink("lifecycle", "lifecycle.\(phase)", [
+        emit("lifecycle", "lifecycle.\(phase)", [
             "phase": phase,
             "applicationState": Self.applicationStateName,
             "timestampMs": Self.nowMs()
@@ -179,14 +193,21 @@ final class AiAppBridgeUiObserver: NSObject {
         let uptimeMs = Self.uptimeMs()
         guard uptimeMs - lastInputEventUptimeMs >= 100 else { return }
         lastInputEventUptimeMs = uptimeMs
-        eventSink("interaction", "ui.input.changed", Self.sanitizedInputEvent(view: view, timestampMs: nowMs))
+        emit("interaction", "ui.input.changed", Self.sanitizedInputEvent(view: view, timestampMs: nowMs))
     }
 
     private func recordFocusChange(_ view: UIView?, focused: Bool) {
         guard let view else { return }
         var data = Self.sanitizedInputEvent(view: view, timestampMs: Self.nowMs())
         data["focused"] = focused
-        eventSink("interaction", "ui.focus.changed", data)
+        emit("interaction", "ui.focus.changed", data)
+    }
+
+    private func emit(_ category: String, _ name: String, _ data: [String: Any]) {
+        eventSink(category, name, data)
+        if let payload = factBuilder(category, name, data) {
+            factSink(payload)
+        }
     }
 
     private static var applicationStateName: String {

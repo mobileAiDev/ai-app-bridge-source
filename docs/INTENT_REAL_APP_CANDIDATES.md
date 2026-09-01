@@ -102,7 +102,7 @@ cd wikipedia-android
 
 固定提交不是静态网页：登录页会先异步检查站点，动态切换密码登录与浏览器 SSO，处理空用户名/密码、离线、unsupported App、强制改密、invalid login、多次失败提示、loading modal 与 LOGIN event；这些分支可直接从 [credentials.ts](https://github.com/moodlehq/moodleapp/blob/66f26caf4b3a29727f10db5b76e493b6b4ccee90/src/core/features/login/pages/credentials/credentials.ts) 和 [credentials.html](https://github.com/moodlehq/moodleapp/blob/66f26caf4b3a29727f10db5b76e493b6b4ccee90/src/core/features/login/pages/credentials/credentials.html) 核验。源码还包含课程、测验、聊天、作业、H5P 和多种 modal 组件。[pinned source tree](https://api.github.com/repos/moodlehq/moodleapp/git/trees/66f26caf4b3a29727f10db5b76e493b6b4ccee90?recursive=1)
 
-它无需先自建后端：固定提交的官方配置内含 `school.moodledemo.net` 和 student/teacher demo 账号；官方开发文档说明该测试站每小时重置，也可直接输入 `student` 或 `teacher` 作为快捷入口。账号属于公开测试数据，但仍应只在内存中传给 Intent，不写入 FactCache 明文。[moodle.config.json](https://github.com/moodlehq/moodleapp/blob/66f26caf4b3a29727f10db5b76e493b6b4ccee90/moodle.config.json) · [working with a Moodle site](https://moodledev.io/general/app/development/development-guide#working-with-a-moodle-site)
+它无需先自建后端：固定提交的官方配置内含 `school.moodledemo.net` 和 student/teacher demo 账号；官方开发文档说明该测试站每小时重置，也可直接输入 `student` 或 `teacher` 作为快捷入口。账号属于公开测试数据，但仍应只在内存中传给 Intent，不写入 FactStore 明文。[moodle.config.json](https://github.com/moodlehq/moodleapp/blob/66f26caf4b3a29727f10db5b76e493b6b4ccee90/moodle.config.json) · [working with a Moodle site](https://moodledev.io/general/app/development/development-guide#working-with-a-moodle-site)
 
 ### 构建与真机条件
 
@@ -185,11 +185,11 @@ Immich 是 AGPL-3.0；同样建议外部 shallow clone + patch manifest，而不
 
 - 只改测试构建的依赖和唯一启动 seam；不添加 accessibility id、不改文案、不移除弹窗、不为 Intent 创建捷径。
 - Bridge 与 external CDP/UIAutomator 观测必须保留独立实现，结果可比对但不能互相喂答案。
-- 密码、token、cookie、app password 只以 secret reference 进入执行器；FactCache 只能记录长度、是否填写、结果类别和已脱敏网络事实。
+- 密码、token、cookie、app password 只以 secret reference 进入执行器；FactStore 只能记录长度、是否填写、结果类别和已脱敏网络事实。
 
 ### 最小验收矩阵
 
-每个首选 App 至少执行以下矩阵，每格保留 `deviceSerial + package + runtimeEpoch + intentId + planRevision + observation cursor`：
+每个首选 App 至少执行以下矩阵，每格保留 `deviceSerial + package + runtimeEpoch + operationId + planRevision + observation cursor`：
 
 | 维度 | 变体 | 必须证明的结果 |
 |---|---|---|
@@ -200,7 +200,7 @@ Immich 是 AGPL-3.0；同样建议外部 shallow clone + patch manifest，而不
 | 生命周期 | 前后台、Activity/route 重建、runtimeEpoch 变化 | 旧计划失效并重新观测，不跨 runtime 盲重放 |
 | 存储 | 高频 UI/event/network/log 写入 | 不因事实落盘拖慢主操作；秘密不落盘；可按 intent 回放证据 |
 
-第一轮结果不能只报成功率。至少同时报告：终态正确率、错误归因准确率、动作数、重规划次数、等待时间、selector/target 类型、误点/重复提交次数、设备 CPU、App/Bridge PSS、FactCache 写入量、UI checkpoint/patch 数、缺失能力及人工介入次数。
+第一轮结果不能只报成功率。至少同时报告：终态正确率、错误归因准确率、动作数、重规划次数、等待时间、selector/target 类型、误点/重复提交次数、设备 CPU、App/Bridge PSS、FactStore 写入量、UI checkpoint/patch 数、缺失能力及人工介入次数。
 
 ## 实际下载与构建顺序
 

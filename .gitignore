@@ -7,6 +7,7 @@ build/
 .dart_tool/
 .flutter-plugins
 .flutter-plugins-dependencies
+flutter/ai_app_bridge_flutter/pubspec.lock
 node_modules/
 .tools/
 *.iml

@@ -47,13 +47,15 @@ class IOSBridgeProvider {
         case 'ios-h5-dom':
           return await this.runtimeGet(args, '/v1/h5/dom');
         case 'ios-h5-eval':
-          return await this.runtimePost(args, '/v1/h5/eval', { script: requiredString(args.script, 'script') });
+          return await this.runtimePost(args, '/v1/h5/eval', runtimeActionPayload(args, { script: requiredString(args.script, 'script') }));
         case 'ios-flutter-tree':
           return await this.flutterTree(args);
         case 'ios-flutter-nodes':
           return await this.flutterNodes(args);
         case 'ios-flutter-action':
-          return await this.runtimePost(args, '/v1/flutter/action', parsePayload(args));
+          return await this.runtimePost(args, '/v1/flutter/action', runtimeActionPayload(args, parsePayload(args)));
+        case 'ios-clear-app-data':
+          return await this.runtimePost(args, '/v1/app/clear-data', runtimeActionPayload(args));
         case 'ios-screenshot':
           return await this.screenshot(args);
         case 'ios-wda-status':
@@ -348,6 +350,7 @@ class IOSBridgeProvider {
       const response = await this.httpRequest('GET', `${endpoint.baseUrl}${endpointPath}`, null, {
         timeoutMs: numberArg(args.httpTimeoutMs, defaultHttpTimeoutMs),
       });
+      verifyRuntimeTarget(args, response, endpoint.baseUrl);
       return {
         ...(response && typeof response === 'object' ? response : { value: response }),
         ok: response?.ok === false ? false : true,
@@ -368,6 +371,7 @@ class IOSBridgeProvider {
     const response = await this.httpRequest('POST', `${endpoint.baseUrl}${endpointPath}`, body, {
       timeoutMs: numberArg(args.httpTimeoutMs, defaultHttpTimeoutMs),
     });
+    verifyRuntimeTarget(args, response, endpoint.baseUrl);
     return {
       ...(response && typeof response === 'object' ? response : { value: response }),
       ok: response?.ok === false ? false : true,
@@ -479,7 +483,7 @@ class IOSBridgeProvider {
         const baseUrl = `http://${formatHostForUrl(host)}:${port}`;
         try {
           const status = await this.httpRequest('GET', `${baseUrl}/v1/status`, null, { timeoutMs });
-          if (status && status.debugBridge) {
+          if (status && status.debugBridge && runtimeTargetMatches(args, status)) {
             return { ok: true, baseUrl, device, port, portSource: 'runtime-probe', hostSource: 'probe' };
           }
         } catch (_) {
@@ -557,13 +561,15 @@ class IOSBridgeProvider {
     const y = requiredNumber(args.tapY ?? args.y, 'tapY');
     const session = await this.ensureWdaSession(args);
     if (!session.ok) return session;
+    const actionLease = await this.registerRuntimeActionLease(args);
+    if (runtimeActionLeaseBlocksDispatch(actionLease, args)) return actionLease;
     const body = { x, y };
     try {
       const response = await this.wdaRequest(args, 'POST', `/session/${session.sessionId}/wda/tap/0`, body);
-      return { ok: true, transport: 'wda', action: 'tap', session, x, y, response };
+      return { ok: true, transport: 'wda', action: 'tap', session, x, y, actionLease, response };
     } catch (firstError) {
       const response = await this.wdaRequest(args, 'POST', `/session/${session.sessionId}/actions`, pointerAction(x, y));
-      return { ok: true, transport: 'wda-actions', action: 'tap', session, x, y, firstError: firstError.message, response };
+      return { ok: true, transport: 'wda-actions', action: 'tap', session, x, y, actionLease, firstError: firstError.message, response };
     }
   }
 
@@ -571,6 +577,8 @@ class IOSBridgeProvider {
     const text = requiredInputString(args.text ?? args.value, 'text');
     const session = await this.ensureWdaSession(args);
     if (!session.ok) return session;
+    const actionLease = await this.registerRuntimeActionLease(args);
+    if (runtimeActionLeaseBlocksDispatch(actionLease, args)) return actionLease;
     const tapped = args.tapX !== undefined && args.tapY !== undefined
       ? await this.wdaTap({ ...args, wdaSessionId: session.sessionId })
       : null;
@@ -589,6 +597,7 @@ class IOSBridgeProvider {
         transport: 'wda-element-value',
         action: 'input',
         session,
+        actionLease,
         textLength: text.length,
         tapped,
         element: elementTarget,
@@ -600,10 +609,10 @@ class IOSBridgeProvider {
 
     try {
       const response = await this.wdaRequest(args, 'POST', `/session/${session.sessionId}/keys`, body);
-      return { ok: true, transport: 'wda', action: 'input', session, textLength: text.length, tapped, response };
+      return { ok: true, transport: 'wda', action: 'input', session, actionLease, textLength: text.length, tapped, response };
     } catch (firstError) {
       const response = await this.wdaRequest(args, 'POST', `/session/${session.sessionId}/wda/keys`, body);
-      return { ok: true, transport: 'wda', action: 'input', session, textLength: text.length, tapped, firstError: firstError.message, response };
+      return { ok: true, transport: 'wda', action: 'input', session, actionLease, textLength: text.length, tapped, firstError: firstError.message, response };
     }
   }
 
@@ -646,10 +655,12 @@ class IOSBridgeProvider {
     const durationMs = numberArg(args.durationMs, 500);
     const session = await this.ensureWdaSession(args);
     if (!session.ok) return session;
+    const actionLease = await this.registerRuntimeActionLease(args);
+    if (runtimeActionLeaseBlocksDispatch(actionLease, args)) return actionLease;
     const actions = swipeAction(startX, startY, endX, endY, durationMs);
     try {
       const response = await this.wdaRequest(args, 'POST', `/session/${session.sessionId}/actions`, actions);
-      return { ok: true, transport: 'wda-actions', action: 'swipe', session, startX, startY, endX, endY, durationMs, response };
+      return { ok: true, transport: 'wda-actions', action: 'swipe', session, actionLease, startX, startY, endX, endY, durationMs, response };
     } catch (firstError) {
       const response = await this.wdaRequest(args, 'POST', `/session/${session.sessionId}/wda/dragfromtoforduration`, {
         fromX: startX,
@@ -658,7 +669,37 @@ class IOSBridgeProvider {
         toY: endY,
         duration: Math.max(durationMs / 1000, 0.05),
       });
-      return { ok: true, transport: 'wda-drag', action: 'swipe', session, startX, startY, endX, endY, durationMs, firstError: firstError.message, response };
+      return { ok: true, transport: 'wda-drag', action: 'swipe', session, actionLease, startX, startY, endX, endY, durationMs, firstError: firstError.message, response };
+    }
+  }
+
+  async registerRuntimeActionLease(args = {}) {
+    const actionId = args.runtimeActionId ?? args.requestId;
+    if (actionId === undefined || actionId === null) return null;
+    if (!(args.runtimeUrl || args.iosHost || args.host || args.iosPort || args.port)) {
+      return {
+        ok: false,
+        error: 'runtime_action_lease_endpoint_required',
+        message: 'Pass runtimeUrl or an iOS runtime host/port to correlate WDA effects with in-app facts.',
+      };
+    }
+    try {
+      return await this.runtimePost(args, '/v1/action/lease', runtimeActionPayload(args, { durationMs: 5_000 }));
+    } catch (error) {
+      if (error?.aiAppBridgeIOSRuntimeTargetMismatch) {
+        return {
+          ok: false,
+          error: 'runtime_bundle_mismatch',
+          expectedBundleId: error.expectedBundleId,
+          actualBundleId: error.actualBundleId,
+          message: firstErrorLine(error.message || String(error)),
+        };
+      }
+      return {
+        ok: false,
+        error: 'runtime_action_lease_unavailable',
+        message: firstErrorLine(error.message || String(error)),
+      };
     }
   }
 
@@ -1010,10 +1051,58 @@ function parsePayload(args = {}) {
   return { action: requiredString(args.action, 'action') };
 }
 
+function runtimeActionPayload(args = {}, payload = {}) {
+  const actionId = args.runtimeActionId ?? args.requestId;
+  const runtimeEpoch = args.runtimeEpoch;
+  const expectedBundleId = args.bundleId;
+  return {
+    ...(payload && typeof payload === 'object' ? payload : {}),
+    ...(actionId === undefined || actionId === null ? {} : { actionId: String(actionId) }),
+    ...(expectedBundleId === undefined || expectedBundleId === null || String(expectedBundleId).length === 0
+      ? {}
+      : { expectedBundleId: String(expectedBundleId) }),
+    ...(runtimeEpoch === undefined || runtimeEpoch === null || String(runtimeEpoch).length === 0
+      ? {}
+      : { runtimeEpoch: String(runtimeEpoch) }),
+  };
+}
+
+function runtimeTargetMatches(args = {}, response) {
+  const expected = args.bundleId === undefined || args.bundleId === null ? '' : String(args.bundleId);
+  const actual = response?.app?.bundleId === undefined || response?.app?.bundleId === null
+    ? ''
+    : String(response.app.bundleId);
+  return !expected || !actual || expected === actual;
+}
+
+function runtimeActionLeaseBlocksDispatch(actionLease, args = {}) {
+  if (actionLease?.error === 'runtime_epoch_mismatch'
+    || actionLease?.error === 'runtime_bundle_mismatch') return true;
+  return args.runtimeEpoch !== undefined
+    && args.runtimeEpoch !== null
+    && String(args.runtimeEpoch).length > 0
+    && actionLease?.ok !== true;
+}
+
+function verifyRuntimeTarget(args, response, endpoint) {
+  if (runtimeTargetMatches(args, response)) return;
+  const error = new Error(`iOS runtime bundle mismatch at ${endpoint}: expected ${args.bundleId}, got ${response.app.bundleId}`);
+  error.aiAppBridgeIOSRuntimeTargetMismatch = true;
+  error.expectedBundleId = String(args.bundleId);
+  error.actualBundleId = String(response.app.bundleId);
+  throw error;
+}
+
 function captureQuery(args = {}) {
   return {
     sinceId: args.sinceId,
     sinceMs: args.sinceMs,
+    persisted: booleanArg(args.persisted),
+    factCursor: args.factCursor,
+    runtimeEpoch: args.runtimeEpoch,
+    actionId: args.actionId,
+    fromObservedAtMs: args.fromObservedAtMs,
+    toObservedAtMs: args.toObservedAtMs,
     limit: args.limit,
   };
 }
@@ -1036,6 +1125,7 @@ function iosSetupSuggestion(device, runtime, wda) {
 }
 
 function iosErrorCode(command, error) {
+  if (error?.aiAppBridgeIOSRuntimeTargetMismatch) return 'ios_runtime_bundle_mismatch';
   const stderr = String(error?.stderr || '');
   const stdout = String(error?.stdout || '');
   const message = String(error?.message || error || '');
@@ -1208,5 +1298,7 @@ module.exports = {
   selectDeviceFromList,
   shapeDevice,
   requiredInputString,
+  runtimeActionPayload,
+  runtimeTargetMatches,
   wdaSessionIdFromResponse,
 };

@@ -1,6 +1,6 @@
-# AI App Bridge CLI
+# AI App Bridge Desktop MCP Provider
 
-AI App Bridge CLI/MCP supports Android native apps, Android WebView/H5/CDP,
+The AI App Bridge desktop MCP provider supports Android native apps, Android WebView/H5/CDP,
 Flutter apps on Android and iOS, iOS native apps via `AiAppBridgeIOS` plus
 WebDriverAgent/XCUITest, WKWebView, and desktop Web Bridge sessions.
 
@@ -13,35 +13,21 @@ Command domains:
 - `webview`: `h5-*`, `flutter-h5-*`, `webview-pages`, `webview-network`, `webview-console`
 - `ios`: `ios-devices`, `ios-doctor`, `ios-setup`, `ios-*` runtime evidence, WDA tree/tap/input/swipe, WKWebView, and Flutter iOS
 - `web`: `web-session-start`, `web-sessions`, `web-status`, `web-dom`, `web-logs`, `web-network`, `web-state`, `web-events`, `web-command`, `web-click`, `web-input`, `web-wait`, `web-scroll`
-- `diagnostics` / `advanced`: `logcat`, `smoke`, `batch`, `forward`, `remove-forward`
+- `diagnostics` / `advanced`: `logcat`, `intent`, `batch`, `execution`, `forward`, `remove-forward`
 
-For MCP clients, the default surface is compact: call `capabilities` to discover
-domains, commands, and options, then call `run` with the selected command.
+MCP exposes exactly two tools: call `capabilities` to discover domains,
+commands, and options, then call `run` with the selected command. High-level
+command names are syntax inside this canonical contract, not separate tools or
+a second execution interface.
 
 ```bash
 npm install -g @mobileaidev/ai-app-bridge
-
-ai-app-bridge status --package-name io.github.mobileaidev.aiappbridge.sample
-ai-app-bridge tree --package-name io.github.mobileaidev.aiappbridge.sample
-ai-app-bridge install-apk --package-name io.github.mobileaidev.aiappbridge.sample --apk-path app-debug.apk
-ai-app-bridge clear-app-data --package-name io.github.mobileaidev.aiappbridge.sample
-ai-app-bridge launch-app --package-name io.github.mobileaidev.aiappbridge.sample
-ai-app-bridge launch-activity --package-name io.github.mobileaidev.aiappbridge.sample --activity .MainActivity --extra route=/home
-ai-app-bridge screenshot --package-name io.github.mobileaidev.aiappbridge.sample
-ai-app-bridge input-text --package-name io.github.mobileaidev.aiappbridge.sample --text "中文输入" --hide-keyboard
-ai-app-bridge network --package-name io.github.mobileaidev.aiappbridge.sample --compact --url-filter /api/
-ai-app-bridge webview-network --package-name io.github.mobileaidev.aiappbridge.sample --duration-ms 3000
-ai-app-bridge ios-devices
-ai-app-bridge ios-doctor --device-id <device-or-udid> --bundle-id <ios.bundle.id>
-ai-app-bridge ios-setup --device-id <device-or-udid> --bundle-id <ios.bundle.id> --team-id <APPLE_TEAM_ID> --start-wda
-ai-app-bridge ios-status --device-id <device-or-udid> --bundle-id <ios.bundle.id>
-ai-app-bridge ios-tap --bundle-id <ios.bundle.id> --tap-x 120 --tap-y 360 --wda-url <wda-url-from-setup>
-ai-app-bridge ios-input --bundle-id <ios.bundle.id> --accessibility-id sample_text_field --clear-first --text "hello" --wda-url <wda-url-from-setup>
-ai-app-bridge-mcp # then run web-session-start / web-* commands through MCP
-ai-app-bridge thaw-app --package-name io.github.mobileaidev.aiappbridge.sample
-ai-app-bridge freeze-app --package-name io.github.mobileaidev.aiappbridge.sample
 ai-app-bridge-mcp --help
 ```
+
+Configure `ai-app-bridge-mcp` as the MCP server, then call `capabilities` and
+`run`. The repository's raw Node command dispatcher is an internal provider and
+test seam; it is not installed as another product entry.
 
 AI agents, model clients, automation frameworks, and IDE MCP clients reading
 this README should load `skills/ai-app-bridge-use/SKILL.md` before operating
@@ -53,18 +39,37 @@ directory, for example `$CODEX_HOME/skills/ai-app-bridge-use` on macOS/Linux or
 `%USERPROFILE%\.codex\skills\ai-app-bridge-use` on Windows, then restart or
 refresh the session.
 
-MCP defaults to a compact tool surface to avoid loading every command schema
-into the model context:
+MCP exposes one canonical surface so every command follows the same
+routing and execution rules:
 
 - `capabilities` lists supported targets, command domains, command names, and optional argument names.
 - `run` executes a selected command with command-specific arguments.
 
 This keeps install, data reset, launch, UI action, Flutter, WebView/H5/CDP,
-iOS, Web Bridge, logcat, network, permission, smoke, batch, and port-forward
+iOS, Web Bridge, logcat, network, permission, batch, and port-forward
 capabilities discoverable without exposing dozens of full schemas at session start.
-Set `AI_APP_BRIDGE_MCP_SURFACE=full` before launching
-`ai-app-bridge-mcp` only when a client needs the legacy one-tool-per-command
-surface.
+
+For `tap-flutter-text`, a text-only call remains valid when the current
+operable tree contains one physical target. If the same text identifies
+multiple controls, pass the selected `page-summary.coreElements[].key` as
+`elementKey` (preferred), or an explicit one-based `occurrence`. A missing or
+stale key returns a structured selector error and never falls back to tapping
+the first text match.
+
+## Observable operation model
+
+Ordinary commands, Intent, and Script share target identity, mandatory
+`_feedback`, FactStore correlation, and action serialization. `intent`, `batch`,
+and proxies such as `install-apk` always create an operation. Use `execution`
+to read incremental progress or to `decide`, `pause`, `resume`, and `cancel`
+while the executor is running.
+
+`managed` lets the agent choose at planned decision points. `autonomous` runs a
+previously approved plan without a model round trip between ordinary steps.
+Both modes remain observable and persist every step; both stop at safe points
+when paused, and neither turns dispatch success, a hit component, or a changed
+UI generation into semantic success. The agent makes that judgment from the
+current summary and correlated facts.
 
 The MCP server accepts both standard `Content-Length` framed JSON-RPC messages
 and single-line JSON messages. Responses use the format of the first request on
@@ -86,23 +91,32 @@ The observer keeps at most 32 targets and retires a target after 30 minutes
 without an explicit operation. Its limit, expirations, evictions, failures, and
 dropped-log counters are visible in `_feedback.observer`.
 
-Facts are stored in a local SQLite WAL database with `mmap` enabled. The MCP
-default `auto` profile selects 512 MB when total disk capacity is at least 16 GiB and at
-least 4 GiB is available, 256 MB when total capacity is at least 4 GiB and at
-least 2 GiB is available, and 64 MB otherwise. Explicitly select a profile with
-`AI_APP_BRIDGE_FACT_CACHE_PROFILE=512mb`, `256mb`, or `64mb`, disable persistence
-with `AI_APP_BRIDGE_FACT_CACHE=off`, or override the location with
-`AI_APP_BRIDGE_FACT_CACHE_PATH`. The default macOS path is
-`~/Library/Caches/ai-app-bridge/fact-cache/facts.sqlite`.
+Facts are durably appended to segmented files through the bundled native
+`mmap` core. A SQLite projection contains only rebuildable query locations and
+dedupe metadata; it never stores the authoritative fact payload. Segmented mmap
+is the only payload store, and native-load, corruption, lock, or recovery errors
+never switch to a second storage engine.
 
-Partitions have independent shares of the total budget: network 30%, UI 20%,
-App logs 12%, device logs 8%, state/events 10%, actions 10%, notes 5%, and index
-metadata 5%. Quotas include the database, WAL, and shared-memory sidecar. The
-feedback reports the selected profile, disk selection inputs, and requested and
-effective mmap sizes. Persistent mode requires a Node runtime with
-`node:sqlite`; if it is unavailable, foreground commands still run and report
-the explicit fact-cache failure, but history is unavailable. The server does
-not silently claim an in-memory buffer is persistent.
+The Host MCP default `auto` mmap profile selects 1 GiB when total disk capacity
+is at least 32 GiB and at least 8 GiB is available, 512 MiB at 16/4 GiB,
+256 MiB at 4/2 GiB, and 64 MiB otherwise. If even the 64 MiB profile plus the
+256 MiB safety reserve does not fit, persistence is disabled instead of
+consuming the reserve. Explicitly select a Host mmap profile with
+`AI_APP_BRIDGE_FACT_STORE_PROFILE=1gb`, `512mb`, `256mb`, or `64mb`, or override the directory with
+`AI_APP_BRIDGE_FACT_STORE_PATH`. The default macOS path is
+`~/Library/Caches/ai-app-bridge/fact-store-v1`.
+
+Partitions have independent hard shares of the total budget: network 25%, UI
+18%, App logs 10%, device logs 7%, state/events 10%, actions 13%, notes 5%, and
+index facts 2%. The remaining 10% covers mmap manifests, recovery, and critical
+control operations. The rebuildable Host SQLite projection has its own 1 GiB
+budget and never competes with or evicts mmap facts. Feedback reports the
+selected profile, disk selection inputs, segment size, storage health, gaps,
+and dropped records. When the SQLite projection is unavailable, Host queries
+scan the authoritative mmap segments with bounded cursors. If authoritative
+persistence is unavailable, reads report the storage state and mutations are
+rejected before dispatch; the server never labels an in-memory buffer as
+persistent.
 
 The automatic collector persists network metadata and redacted headers. It
 stores raw body byte counts plus omission flags, not request or response body
@@ -110,7 +124,7 @@ content. An explicit live `network` read keeps its existing behavior. Each fact
 also carries a canonical target key, App identity, runtime epoch, global
 sequence, timestamps, and an action id when correlation is available.
 
-Existing evidence commands read the persisted timeline without adding a new
+Evidence commands read the persisted timeline without adding a new
 top-level command. Pass `history: true`, then reuse the returned opaque
 `factCursor` for the next page. `events`/`ios-events`/`web-events` additionally
 accept `includeActions: true` to return correlated execution records:
@@ -125,8 +139,9 @@ accept `includeActions: true` to return correlated execution records:
 }
 ```
 
-Every normal object result keeps its legacy fields and adds `_feedback` unless
-`feedback: "off"` is requested. The default `auto` mode does not add post-action
+Every normal object result keeps its command fields and always adds `_feedback`;
+feedback cannot be disabled.
+The default `auto` mode does not add post-action
 UI polling, trees, or screenshots. `feedback: "full"` waits briefly for a correlated UI event; when no
 change is observed, it returns an inconclusive result plus current tree and
 screenshot references instead of claiming success. Observer health, runtime
@@ -147,26 +162,45 @@ at most 64 MB total. An explicitly supplied `outFile` is user-owned and is not
 automatically removed. Screenshot bytes remain files and are never copied into
 the fact database.
 
-For multi-step app automation, call `run` with `command: "batch"`. Batch steps
-run serially in one MCP call, so a failed step can stop and mark the remaining
-steps as skipped without mixing results from different commands:
+For multi-step app automation, use `run` with `command: "batch"` and the
+canonical bounded Script recipe:
+steps may be optional, branch on an earlier status or bounded JSON path, use a
+soft total deadline, and retry only under the explicit mutation-safety rules.
+Script steps default to `dispatch` verification: put semantic postconditions in
+explicit wait, page-summary, or decision steps. Setting `verification: "effect"`
+opts mutating steps into correlated post-action observation (`feedback: "full"`
+is supplied when omitted); read-only steps still use their command result.
+Steps execute within one observable Script operation, so the model does not
+have to decide between every known-safe click. The agent may monitor its facts
+in parallel and intervene before the next mutation:
 
 ```json
 {
   "command": "batch",
+  "operationId": "login-recipe-1",
+  "executionMode": "autonomous",
   "arguments": {
+    "version": 1,
+    "maxDurationMs": 30000,
     "defaults": {
-      "packageName": "io.github.mobileaidev.aiappbridge.sample"
+      "packageName": "io.github.mobileaidev.aiappbridge.sample",
+      "requestId": "login-recipe-1"
     },
     "steps": [
       { "id": "launch", "command": "launch-app" },
-      { "id": "wait-home", "command": "wait-text", "arguments": { "targetText": "Home" } },
-      { "id": "capture-logs", "command": "logs", "arguments": { "limit": 20 } }
+      { "id": "wait-home", "command": "wait-text", "required": false, "arguments": { "targetText": "Home" } },
+      { "id": "capture-logs", "command": "logs", "when": { "step": "wait-home", "status": "passed" }, "arguments": { "limit": 20 } }
     ],
     "stopOnError": true
   }
 }
 ```
+
+Retries are capped at five attempts. Mutations are never replayed after an
+ambiguous dispatch. A mutation retry additionally requires
+`allowRedispatch: true`, a stable request id, a definite failed verdict, and a
+durable execution-ledger receipt. Batch removes model/network round trips; it
+does not remove the device's actual touch, rendering, or stability time.
 
 For dynamic or transient screens, MCP agents can use `freeze-app`/`thaw-app` as
 an optional stabilization control: thaw before reads, actions, waits, or
@@ -196,15 +230,15 @@ for Chinese and other Unicode text because `adb shell input text` is ASCII-only
 on many Android 16 devices; ASCII text can still fall back to ADB when an older
 bridge runtime is running.
 
-When `screenshot` or `smoke` runs without `--out-file`, the CLI writes a unique
+When `screenshot` runs without `outFile`, the provider writes a unique
 PNG under a git-ignored project artifact directory. Gradle, Android, and Flutter
 projects normally use `build/ai_app_bridge_artifacts`; Node projects can use
 `node_modules/.cache/ai_app_bridge_artifacts`; Swift projects can use
 `.build/ai_app_bridge_artifacts`. If the current git worktree has no ignored
 artifact candidate, generated defaults go under `.git/ai_app_bridge_artifacts`
 so they cannot dirty the repository root. It keeps the newest 20 generated
-screenshots for each command prefix. Use `--artifact-dir` to choose an ignored
-directory, or `--out-file` when a fixed path is intentional.
+screenshots for each command prefix. Use `artifactDir` to choose an ignored
+directory, or `outFile` when a fixed path is intentional.
 
 `launch-app` queries Android LAUNCHER activities before starting the app. If a
 debug dependency exposes multiple launcher entries, it returns

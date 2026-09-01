@@ -4,6 +4,7 @@ import android.annotation.TargetApi
 import android.app.Activity
 import android.app.Application
 import android.content.Context
+import android.content.ContextWrapper
 import android.content.pm.ApplicationInfo
 import android.graphics.Bitmap
 import android.graphics.Canvas
@@ -15,6 +16,9 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
 import android.os.SystemClock
+import android.provider.Settings
+import android.text.InputType
+import android.text.method.PasswordTransformationMethod
 import android.util.Base64
 import android.util.Log
 import android.view.MotionEvent
@@ -23,8 +27,11 @@ import android.view.SurfaceView
 import android.view.View
 import android.view.ViewGroup
 import android.view.Window
+import android.view.WindowManager
+import android.view.accessibility.AccessibilityNodeInfo
 import android.webkit.WebView
 import android.widget.EditText
+import android.widget.ImageView
 import android.widget.TextView
 import org.json.JSONArray
 import org.json.JSONObject
@@ -44,11 +51,13 @@ import java.util.ArrayDeque
 import java.util.Collections
 import java.util.IdentityHashMap
 import java.util.LinkedHashMap
+import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
@@ -63,9 +72,12 @@ object AiAppBridge {
     private const val maxEventEntries = 300
     private const val maxStateEntries = 200
     private const val maxCapturedBodyChars = 20_000
+    private const val maxNativeAccessibilityNodes = 512
+    private const val maxNativeAccessibilityDepth = 32
     private const val bridgeVersion = "0.2.8"
     private const val redactedValue = "[redacted]"
     private val runtimeEpoch = "${System.currentTimeMillis()}-${UUID.randomUUID()}"
+    private val factStoreGeneration = AtomicLong(0)
     private val sensitiveKeyPattern = Regex(
         "(?i)(authorization|cookie|token|accessToken|refreshToken|session|password|passwd|pwd|secret|mobile|phone|smsCode|verifyCode|verificationCode|captcha)",
     )
@@ -158,6 +170,9 @@ object AiAppBridge {
     @Volatile
     private var currentActivity: WeakReference<Activity>? = null
 
+    @Volatile
+    private var factApplicationContext: Context? = null
+
     private val mainHandler = Handler(Looper.getMainLooper())
     private val captureLock = Any()
     private val captureSequence = AtomicLong(0)
@@ -165,6 +180,8 @@ object AiAppBridge {
     private val networkEntries = ArrayDeque<JSONObject>()
     private val eventEntries = ArrayDeque<JSONObject>()
     private val stateEntries = LinkedHashMap<String, JSONObject>()
+    private val observationController = ObservationRuntimeController()
+    private val observationFactStoreLifecycle = ObservationFactStoreLifecycle(SegmentedFactStore.shared)
     @Volatile
     private var uiObserver: AndroidUiObserver? = null
     private val webViewAdapters = CopyOnWriteArrayList<WebViewAdapter>(
@@ -173,14 +190,16 @@ object AiAppBridge {
 
     @JvmStatic
     fun start(context: Context) {
+        factApplicationContext = context.applicationContext
         if (context is Activity) {
             currentActivity = WeakReference(context)
         }
-        val observer = ensureUiObserver()
         registerLifecycleCallbacks(context)
-        if (context is Activity) {
-            observer.attach(context, reason = "bridge-start")
-        }
+        applyObservationTransition(
+            context = context,
+            transition = observationController.onBridgeStarted(),
+            reason = "bridge-start",
+        )
         if (server != null) {
             return
         }
@@ -192,6 +211,59 @@ object AiAppBridge {
                 it.start()
             }
         }
+    }
+
+    /** Configures observation independently from the local bridge server. */
+    @JvmStatic
+    @JvmOverloads
+    fun configureObservation(
+        context: Context,
+        mode: AiAppBridgeObservationMode,
+        channels: AiAppBridgeObservationChannels = AiAppBridgeObservationChannels(),
+    ) {
+        factApplicationContext = context.applicationContext
+        if (context is Activity) {
+            currentActivity = WeakReference(context)
+        }
+        registerLifecycleCallbacks(context)
+        applyObservationTransition(
+            context = context,
+            transition = observationController.configure(mode, channels),
+            reason = "configuration",
+        )
+    }
+
+    /** Reflection-friendly additive overload used by Flutter and other optional adapters. */
+    @JvmStatic
+    fun configureObservation(context: Context, enabled: Boolean, ui: Boolean) {
+        configureObservation(
+            context = context,
+            mode = if (enabled) AiAppBridgeObservationMode.ON else AiAppBridgeObservationMode.OFF,
+            channels = AiAppBridgeObservationChannels(ui = ui),
+        )
+    }
+
+    /** Starts the UI observation channel without starting or changing the bridge server. */
+    @JvmStatic
+    fun startObservation(context: Context) {
+        configureObservation(
+            context = context,
+            mode = AiAppBridgeObservationMode.ON,
+            channels = AiAppBridgeObservationChannels(ui = true),
+        )
+    }
+
+    /** Stops observation without stopping or changing the bridge server. */
+    @JvmStatic
+    fun stopObservation() {
+        applyObservationTransition(
+            context = null,
+            transition = observationController.configure(
+                mode = AiAppBridgeObservationMode.OFF,
+                channels = observationController.channels,
+            ),
+            reason = "explicit-stop",
+        )
     }
 
     @JvmStatic
@@ -300,6 +372,15 @@ object AiAppBridge {
             uiObserver?.let { return it }
             return AndroidUiObserver(
                 mainHandler = mainHandler,
+                factSink = AndroidObservationFactStoreRegistry,
+                factPayloadFactory = { category, name, data ->
+                    SanitizedFactPayload.observation(
+                        context = mobileFactContext(),
+                        category = category,
+                        name = name,
+                        data = data,
+                    )
+                },
                 eventSink = { category, name, data ->
                     recordEventPayload(
                         JSONObject()
@@ -311,6 +392,64 @@ object AiAppBridge {
                 },
             ).also { uiObserver = it }
         }
+    }
+
+    private fun applyObservationTransition(
+        context: Context?,
+        transition: ObservationTransition,
+        reason: String,
+    ) {
+        when (transition) {
+            ObservationTransition.START -> {
+                startObservationFactStore(context)
+            }
+
+            ObservationTransition.STOP -> {
+                observationFactStoreLifecycle.stop()
+            }
+            ObservationTransition.NONE -> {
+                if (observationController.running()) {
+                    startObservationFactStore(context)
+                }
+            }
+        }
+        if (uiObservationEnabled()) {
+            val activity = (context as? Activity) ?: currentActivity?.get()
+            if (activity != null) {
+                ensureUiObserver().attach(activity, reason)
+            }
+        } else {
+            uiObserver?.stop()
+        }
+    }
+
+    private fun uiObservationEnabled(): Boolean =
+        observationController.running() && observationController.channels.ui
+
+    private fun startObservationFactStore(context: Context?) {
+        val target = context ?: currentActivity?.get() ?: return
+        try {
+            observationFactStoreLifecycle.start(MobileFactStoreProfiles.forContext(target))
+        } catch (error: Throwable) {
+            Log.w(tag, "failed to configure observation fact store", error)
+        }
+    }
+
+    private fun stopObservationFactStoreForMaintenance(timeoutMs: Long = 2_000L): Boolean {
+        observationFactStoreLifecycle.stop()
+        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
+        while (System.nanoTime() < deadline) {
+            if (observationFactStoreLifecycle.snapshot().lifecycleState == SegmentedFactStoreState.CLOSED) {
+                return true
+            }
+            try {
+                Thread.sleep(10L)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                return false
+            }
+        }
+        return observationFactStoreLifecycle.snapshot().lifecycleState == SegmentedFactStoreState.CLOSED
     }
 
     private fun registerLifecycleCallbacks(context: Context) {
@@ -326,30 +465,42 @@ object AiAppBridge {
                 object : Application.ActivityLifecycleCallbacks {
                     override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) {
                         currentActivity = WeakReference(activity)
-                        uiObserver?.onLifecycle(activity, "created")
+                        if (uiObservationEnabled()) {
+                            ensureUiObserver().onLifecycle(activity, "created")
+                        }
                     }
 
                     override fun onActivityStarted(activity: Activity) {
                         currentActivity = WeakReference(activity)
-                        uiObserver?.onLifecycle(activity, "started")
+                        if (uiObservationEnabled()) {
+                            ensureUiObserver().onLifecycle(activity, "started")
+                        }
                     }
 
                     override fun onActivityResumed(activity: Activity) {
                         currentActivity = WeakReference(activity)
-                        uiObserver?.onLifecycle(activity, "resumed")
+                        if (uiObservationEnabled()) {
+                            ensureUiObserver().onLifecycle(activity, "resumed")
+                        }
                     }
 
                     override fun onActivityPaused(activity: Activity) {
-                        uiObserver?.onLifecycle(activity, "paused")
+                        if (uiObservationEnabled()) {
+                            uiObserver?.onLifecycle(activity, "paused")
+                        }
                     }
 
                     override fun onActivityStopped(activity: Activity) {
-                        uiObserver?.onLifecycle(activity, "stopped")
+                        if (uiObservationEnabled()) {
+                            uiObserver?.onLifecycle(activity, "stopped")
+                        }
                     }
                     override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) = Unit
 
                     override fun onActivityDestroyed(activity: Activity) {
-                        uiObserver?.onLifecycle(activity, "destroyed")
+                        if (uiObservationEnabled()) {
+                            uiObserver?.onLifecycle(activity, "destroyed")
+                        }
                         if (currentActivity?.get() == activity) {
                             currentActivity = null
                         }
@@ -394,6 +545,7 @@ object AiAppBridge {
             event.put("data", payload.opt("data"))
         }
         appendBounded(logEntries, event, maxLogEntries)
+        persistMobileFact(event) { context -> SanitizedFactPayload.log(context, event) }
         return event
     }
 
@@ -416,6 +568,7 @@ object AiAppBridge {
             event.put("error", payload.opt("error"))
         }
         appendBounded(networkEntries, event, maxNetworkEntries)
+        persistMobileFact(event) { context -> SanitizedFactPayload.network(context, event) }
         return event
     }
 
@@ -435,18 +588,69 @@ object AiAppBridge {
             }
             stateEntries["$namespace.$key"] = event
         }
+        persistMobileFact(event) { context -> SanitizedFactPayload.state(context, event) }
         return event
     }
 
     private fun recordEventPayload(payload: JSONObject, source: String): JSONObject {
+        val category = payload.optString("category", "app")
+        val name = payload.optString("name", "event")
         val event = baseCapture(type = "event", source = source)
-            .put("category", payload.optString("category", "app"))
-            .put("name", payload.optString("name", "event"))
+            .put("category", category)
+            .put("name", name)
         if (payload.has("data")) {
             event.put("data", payload.opt("data"))
         }
         appendBounded(eventEntries, event, maxEventEntries)
+        if (source != "ui-observer") {
+            persistMobileFact(event) { context -> SanitizedFactPayload.event(context, event) }
+        }
         return event
+    }
+
+    private fun persistMobileFact(
+        event: JSONObject,
+        factory: (MobileFactEnvelopeContext) -> SanitizedFactPayload,
+    ) {
+        if (!observationController.running()) {
+            return
+        }
+        try {
+            AndroidObservationFactStoreRegistry.enqueue(factory(mobileFactContext(event)))
+        } catch (_: Throwable) {
+            // Persistent observation is additive and must never affect the host app.
+        }
+    }
+
+    private fun mobileFactContext(event: JSONObject? = null): MobileFactEnvelopeContext {
+        val context = factApplicationContext ?: currentActivity?.get()?.applicationContext
+        val packageName = context?.packageName ?: "unknown"
+        val rawDeviceIdentity = try {
+            context?.contentResolver?.let {
+                Settings.Secure.getString(it, Settings.Secure.ANDROID_ID)
+            }
+        } catch (_: Throwable) {
+            null
+        } ?: "${Build.MANUFACTURER}:${Build.MODEL}:${Build.FINGERPRINT}"
+        val nowMs = System.currentTimeMillis()
+        val occurredAtMs = event?.optLong("timestampMs", nowMs) ?: nowMs
+        val actionId = event?.optString("actionId")?.takeIf { it.isNotBlank() }
+            ?: CaptureActionContext.currentActionId()
+        return MobileFactEnvelopeContext(
+            platform = "android",
+            packageName = packageName,
+            bundleId = null,
+            model = Build.MODEL ?: "unknown",
+            deviceIdentity = SanitizedFactPayload.stableDeviceIdentity(
+                platform = "android",
+                appIdentifier = packageName,
+                rawIdentity = rawDeviceIdentity,
+            ),
+            runtimeEpoch = runtimeEpoch,
+            actionId = actionId,
+            occurredAtMs = occurredAtMs,
+            observedAtMs = nowMs,
+        )
     }
 
     private fun baseCapture(type: String, source: String): JSONObject {
@@ -477,6 +681,85 @@ object AiAppBridge {
                 .put("state", stateEntries.size)
                 .put("events", eventEntries.size)
         }
+    }
+
+    private fun observationStatusJson(): JSONObject {
+        val status = observationController.status()
+        val uiEnabled = status.running && status.channels.ui
+        return JSONObject()
+            .put("mode", status.mode.name.lowercase(Locale.US))
+            .put("running", status.running)
+            .put("uiEnabled", uiEnabled)
+            .put("uiRunning", uiEnabled && uiObserver?.isActive() == true)
+            .put("bridgeStarted", status.bridgeStarted)
+            .put("channels", JSONObject().put("ui", status.channels.ui))
+    }
+
+    private fun factStoreStatusJson(): JSONObject {
+        val latch = CountDownLatch(1)
+        val value = AtomicReference(observationFactStoreLifecycle.snapshot())
+        observationFactStoreLifecycle.status {
+            value.set(it)
+            latch.countDown()
+        }
+        try {
+            latch.await(500L, TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+        }
+        val status = value.get()
+        val store = status.store
+        val owner = mobileFactContext()
+        val appIdentifier = owner.packageName ?: owner.bundleId ?: "unknown"
+        return JSONObject()
+            .put("desiredRunning", status.desiredRunning)
+            .put("lifecycleState", status.lifecycleState.name.lowercase(Locale.US))
+            .put("profile", status.profile ?: JSONObject.NULL)
+            .put("budgetBytes", status.budgetBytes)
+            .put("quotaScope", "device-app-sandbox")
+            .put("sharedAcrossApps", false)
+            .put("sharedAcrossDevices", false)
+            .put(
+                "quotaOwner",
+                JSONObject()
+                    .put("platform", owner.platform)
+                    .put("deviceIdentityHash", owner.deviceIdentity)
+                    .put("appIdentifier", appIdentifier),
+            )
+            .put("disabledReason", status.disabledReason ?: JSONObject.NULL)
+            .put("directory", status.directory ?: JSONObject.NULL)
+            .put("partitionQuotas", JSONArray(status.partitionQuotas.toList()))
+            .put("state", store.state.name.lowercase(Locale.US))
+            .put("enabled", store.enabled)
+            .put("queuedRecords", store.queuedRecords)
+            .put("acceptedRecords", store.acceptedRecords)
+            .put("writtenRecords", store.writtenRecords)
+            .put("droppedRecords", store.droppedRecords)
+            .put("formatVersion", store.formatVersion)
+            .put("recoveredTail", store.recoveredTail)
+            .put("segmentSizeBytes", store.segmentSizeBytes)
+            .put("segmentCount", store.segmentCount)
+            .put("recordCount", store.recordCount)
+            .put("payloadBytes", store.payloadBytes)
+            .put("nextSequence", store.nextSequence)
+            .put("cleanupPending", store.cleanupPending)
+            .put("inactiveBytes", store.inactiveBytes)
+            .put("cleanupError", store.cleanupError ?: JSONObject.NULL)
+            .put("generation", factStoreGeneration.get())
+            .put(
+                "durability",
+                JSONObject()
+                    .put("mode", "group-flush")
+                    .put("maxIntervalMs", SegmentedFactStore.GROUP_FLUSH_INTERVAL_MS)
+                    .put("maxRecords", SegmentedFactStore.GROUP_FLUSH_RECORD_LIMIT),
+            )
+            .put(
+                "operation",
+                JSONObject()
+                    .put("code", store.operation.code)
+                    .put("systemCode", store.operation.systemCode)
+                    .put("message", store.operation.message),
+            )
     }
 
     private fun buildCaptureResponse(
@@ -866,6 +1149,12 @@ object AiAppBridge {
         private val executor = Executors.newSingleThreadExecutor { task ->
             Thread(task, "ai-app-bridge").apply { isDaemon = true }
         }
+        private var persistedFacts = newPersistedFactQuery()
+
+        private fun newPersistedFactQuery() = PersistedFactQueryService(
+            store = SegmentedFactStore.shared,
+            cursorScope = "${context.packageName}:$runtimeEpoch:${factStoreGeneration.get()}",
+        )
 
         fun start() {
             executor.execute {
@@ -939,35 +1228,61 @@ object AiAppBridge {
                         request.method == "GET" && request.path == "/v1/view/tree" -> {
                             writeJson(socket, 200, buildViewTree())
                         }
+                        request.method == "GET" && request.path == "/v1/view/page-summary" -> {
+                            writeJson(socket, 200, buildNativePageSummary(request.query))
+                        }
                         request.method == "GET" && request.path == "/v1/screenshot" -> {
                             writeJson(socket, 200, buildScreenshot())
                         }
                         request.method == "GET" && request.path == "/v1/logs" -> {
-                            writeJson(socket, 200, buildLogs(request.query))
+                            writeJson(
+                                socket,
+                                200,
+                                if (request.persisted) persistedFacts.query("logs", request.query)
+                                else buildLogs(request.query),
+                            )
                         }
                         request.method == "GET" && request.path == "/v1/network" -> {
-                            writeJson(socket, 200, buildNetwork(request.query))
+                            writeJson(
+                                socket,
+                                200,
+                                if (request.persisted) persistedFacts.query("network", request.query)
+                                else buildNetwork(request.query),
+                            )
                         }
                         request.method == "GET" && request.path == "/v1/state" -> {
-                            writeJson(socket, 200, buildState(request.query))
+                            writeJson(
+                                socket,
+                                200,
+                                if (request.persisted) persistedFacts.query("state", request.query)
+                                else buildState(request.query),
+                            )
                         }
                         request.method == "GET" && request.path == "/v1/events" -> {
-                            writeJson(socket, 200, buildEvents(request.query))
+                            writeJson(
+                                socket,
+                                200,
+                                if (request.persisted) persistedFacts.query("events", request.query)
+                                else buildEvents(request.query),
+                            )
                         }
                         request.method == "GET" && request.path == "/v1/h5/dom" -> {
                             writeJson(socket, 200, buildH5Dom())
                         }
                         request.method == "POST" && request.path == "/v1/action/tap" -> {
-                            writeJson(socket, 200, dispatchTap(request.body))
+                            writeJson(socket, 200, withRuntimeIdentity(dispatchTap(request.body)))
                         }
                         request.method == "POST" && request.path == "/v1/action/input-text" -> {
-                            writeJson(socket, 200, dispatchInputText(request.body))
+                            writeJson(socket, 200, withRuntimeIdentity(dispatchInputText(request.body)))
+                        }
+                        request.method == "POST" && request.path == "/v1/action/lease" -> {
+                            writeJson(socket, 200, withRuntimeIdentity(registerActionLease(request.body)))
                         }
                         request.method == "POST" && request.path == "/v1/flutter/action" -> {
-                            writeJson(socket, 200, dispatchFlutterAction(request.body))
+                            writeJson(socket, 200, withRuntimeIdentity(dispatchFlutterAction(request.body)))
                         }
                         request.method == "POST" && request.path == "/v1/h5/eval" -> {
-                            writeJson(socket, 200, executeH5Script(request.body))
+                            writeJson(socket, 200, withRuntimeIdentity(executeH5Script(request.body)))
                         }
                         request.method == "POST" && request.path == "/v1/flutter/snapshot" -> {
                             updateFlutterSnapshot(request.body)
@@ -986,7 +1301,7 @@ object AiAppBridge {
                             writeJson(socket, 200, postEvent(request.body))
                         }
                         request.method == "POST" && request.path == "/v1/app/clear-data" -> {
-                            writeJson(socket, 200, clearAppData())
+                            writeJson(socket, 200, withRuntimeIdentity(clearAppData(request.body)))
                         }
                         else -> {
                             writeJson(
@@ -1059,9 +1374,17 @@ object AiAppBridge {
                 tail[(start + 3) % tail.size] == '\n'.code
         }
 
-        private fun clearAppData(): JSONObject {
+        private fun clearAppData(body: String): JSONObject {
+            val request = requestJson(body)
+            runtimeEpochMismatch(request)?.let { return it }
+            val actionId = request.optString("actionId", "").takeIf { it.isNotBlank() }
             val cleared = JSONArray()
             val failures = JSONArray()
+            val resumeFactStore = observationController.running()
+            val factStoreClosed = stopObservationFactStoreForMaintenance()
+            if (!factStoreClosed) {
+                failures.put("fact-store-close-timeout")
+            }
             synchronized(captureLock) {
                 logEntries.clear()
                 networkEntries.clear()
@@ -1070,19 +1393,29 @@ object AiAppBridge {
             }
             cleared.put("runtime-captures")
 
-            context.databaseList().forEach { databaseName ->
-                if (context.deleteDatabase(databaseName)) {
-                    cleared.put("database:$databaseName")
-                } else {
-                    failures.put("database:$databaseName")
+            context.databaseList()
+                .filterNot { databaseName ->
+                    databaseName.endsWith("-wal") ||
+                        databaseName.endsWith("-shm") ||
+                        databaseName.endsWith("-journal")
                 }
-            }
+                .forEach { databaseName ->
+                    if (context.deleteDatabase(databaseName)) {
+                        cleared.put("database:$databaseName")
+                    } else {
+                        failures.put("database:$databaseName")
+                    }
+                }
 
             deletePathContents("files", context.filesDir, cleared, failures)
-            deletePathContents("cache", context.cacheDir, cleared, failures)
+            if (factStoreClosed || Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                deletePathContents("cache", context.cacheDir, cleared, failures)
+            }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
                 deletePathContents("code-cache", context.codeCacheDir, cleared, failures)
-                deletePathContents("no-backup", context.noBackupFilesDir, cleared, failures)
+                if (factStoreClosed) {
+                    deletePathContents("no-backup", context.noBackupFilesDir, cleared, failures)
+                }
             }
             context.getExternalFilesDirs(null).forEachIndexed { index, dir ->
                 deletePathContents("external-files-$index", dir, cleared, failures)
@@ -1095,7 +1428,12 @@ object AiAppBridge {
             deletePathContents("shared-prefs", File(dataDir, "shared_prefs"), cleared, failures)
             deletePathContents("datastore", File(dataDir, "datastore"), cleared, failures)
             deletePathContents("app-webview", File(dataDir, "app_webview"), cleared, failures)
+            factStoreGeneration.incrementAndGet()
+            persistedFacts = newPersistedFactQuery()
             writePortState(ok = true, port = activePort.get(), error = null)
+            if (resumeFactStore) {
+                startObservationFactStore(context)
+            }
 
             return JSONObject()
                 .put("ok", failures.length() == 0)
@@ -1107,6 +1445,7 @@ object AiAppBridge {
                 )
                 .put("cleared", cleared)
                 .put("failures", failures)
+                .put("actionId", actionId ?: JSONObject.NULL)
                 .put("updatedAtMs", System.currentTimeMillis())
         }
 
@@ -1172,6 +1511,8 @@ object AiAppBridge {
                         .put("current", activity()?.javaClass?.name ?: JSONObject.NULL),
                 )
                 .put("capture", captureCounts())
+                .put("observation", observationStatusJson())
+                .put("factStore", factStoreStatusJson())
                 .put("flutter", JSONObject(AiAppBridge.flutterSnapshot))
                 .put("updatedAtMs", System.currentTimeMillis())
         }
@@ -1209,6 +1550,453 @@ object AiAppBridge {
                     .put("nodeCount", counter.count)
                     .put("updatedAtMs", System.currentTimeMillis())
             }
+        }
+
+        private fun buildNativePageSummary(query: Map<String, String>): JSONObject {
+            val limits = NativePageSummaryQuery.from(query)
+            return runOnMainThread {
+                val activity = activity()
+                    ?: return@runOnMainThread JSONObject()
+                        .put("ok", false)
+                        .put("error", "no_current_activity")
+                        .put("app", JSONObject().put("packageName", context.packageName))
+                val roots = windowRoots(activity)
+                if (roots.isEmpty()) {
+                    return@runOnMainThread JSONObject()
+                        .put("ok", false)
+                        .put("error", "no_decor_view")
+                        .put("app", JSONObject().put("packageName", context.packageName))
+                }
+                val accumulator = NativePageSummaryAccumulator(
+                    maxCoreElements = limits.maxCoreElements,
+                    maxContentBlocks = limits.maxContentBlocks,
+                    maxTextCharacters = limits.maxTextCharacters,
+                    maxTextBlockCharacters = limits.maxTextBlockCharacters,
+                )
+                val counter = NodeCounter()
+                val resourceNames = NativeResourceNameCache { id ->
+                    try {
+                        activity.resources.getResourceName(id)
+                    } catch (_: Throwable) {
+                        null
+                    }
+                }
+                val windows = JSONArray()
+                var activityRootJson: JSONObject? = null
+                roots.forEachIndexed { windowIndex, windowRoot ->
+                    val rootJson = collectNativePageSummary(
+                        activity = activity,
+                        view = windowRoot.root,
+                        accumulator = accumulator,
+                        counter = counter,
+                        resourceNames = resourceNames,
+                        windowIndex = windowIndex,
+                        path = "0",
+                        depth = 0,
+                        parentEffectiveVisible = true,
+                        includeRawTree = limits.includeRawTree,
+                    )
+                    if (windowRoot.activityDecor) activityRootJson = rootJson
+                    if (limits.includeRawTree) {
+                        windows.put(
+                            JSONObject()
+                                .put("index", windowIndex)
+                                .put("type", windowRoot.type)
+                                .put("rootClassName", windowRoot.root.javaClass.name)
+                                .put("activityDecor", windowRoot.activityDecor)
+                                .put("bounds", rectToJson(windowRoot.bounds))
+                                .put("root", rootJson ?: JSONObject.NULL),
+                        )
+                    }
+                }
+                val compact = accumulator.finish(
+                    activityClassName = activity.javaClass.name,
+                    packageName = context.packageName,
+                    windowCount = roots.size,
+                    observedAtMs = System.currentTimeMillis(),
+                )
+                if (limits.includeRawTree) {
+                    compact.put(
+                        "rawTree",
+                        JSONObject()
+                            .put("ok", true)
+                            .put("activity", activity.javaClass.name)
+                            .put("root", activityRootJson ?: JSONObject.NULL)
+                            .put("windows", windows)
+                            .put("windowCount", roots.size)
+                            .put("nodeCount", counter.count)
+                            .put("updatedAtMs", compact.optLong("updatedAtMs")),
+                    )
+                }
+                compact
+            }
+        }
+
+        private fun collectNativePageSummary(
+            activity: Activity,
+            view: View,
+            accumulator: NativePageSummaryAccumulator,
+            counter: NodeCounter,
+            resourceNames: NativeResourceNameCache,
+            windowIndex: Int,
+            path: String,
+            depth: Int,
+            parentEffectiveVisible: Boolean,
+            includeRawTree: Boolean,
+        ): JSONObject? {
+            counter.count += 1
+            val effectiveVisible = parentEffectiveVisible &&
+                view.visibility == View.VISIBLE &&
+                view.alpha > 0f &&
+                view.width > 0 &&
+                view.height > 0
+            val location = IntArray(2)
+            view.getLocationOnScreen(location)
+            val resourceId = resourceNames.nameFor(view.id)
+            val secure = isSecureSummaryInput(view)
+            accumulator.visitNode(
+                NativePageSummaryStructure(
+                    key = "native:$windowIndex:$path:${resourceId.orEmpty()}",
+                    className = view.javaClass.name,
+                    resourceId = resourceId,
+                    visible = effectiveVisible,
+                    enabled = view.isEnabled,
+                    clickable = view.isClickable || view.isLongClickable,
+                    focusable = view.isFocusable,
+                    focused = view.isFocused,
+                    selected = view.isSelected,
+                    bounds = NativePageSummaryBounds(
+                        left = location[0],
+                        top = location[1],
+                        right = location[0] + view.width,
+                        bottom = location[1] + view.height,
+                    ),
+                ),
+            )
+            val rawJson = if (includeRawTree) {
+                JSONObject()
+                    .put("nodeId", counter.count)
+                    .put("className", view.javaClass.name)
+                    .put("simpleClassName", view.javaClass.simpleName)
+                    .put("id", if (view.id == View.NO_ID) JSONObject.NULL else view.id)
+                    .put("resourceName", resourceId ?: JSONObject.NULL)
+                    .put(
+                        "contentDescription",
+                        if (secure) JSONObject.NULL else view.contentDescription?.toString() ?: JSONObject.NULL,
+                    )
+                    .put("visibility", visibilityName(view.visibility))
+                    .put("localVisible", view.visibility == View.VISIBLE)
+                    .put("effectiveVisible", effectiveVisible)
+                    .put("visible", effectiveVisible)
+                    .put("enabled", view.isEnabled)
+                    .put("clickable", view.isClickable)
+                    .put("longClickable", view.isLongClickable)
+                    .put("focusable", view.isFocusable)
+                    .put("focused", view.isFocused)
+                    .put("selected", view.isSelected)
+                    .put("alpha", view.alpha.toDouble())
+                    .put(
+                        "bounds",
+                        JSONObject()
+                            .put("left", location[0])
+                            .put("top", location[1])
+                            .put("right", location[0] + view.width)
+                            .put("bottom", location[1] + view.height)
+                            .put("width", view.width)
+                            .put("height", view.height),
+                    )
+            } else {
+                null
+            }
+            if (includeRawTree && view is TextView) {
+                rawJson?.put("text", if (secure) "" else view.text?.toString()?.take(300).orEmpty())
+                if (secure) rawJson?.put("secure", true)
+            }
+            if (effectiveVisible) {
+                val text = if (!secure && view is TextView) {
+                    view.text?.toString()?.trim()?.replace(nativePageSummaryWhitespace, " ")?.take(500).orEmpty()
+                } else {
+                    ""
+                }
+                val contentDescription = if (!secure) {
+                    view.contentDescription?.toString()?.trim()?.replace(nativePageSummaryWhitespace, " ")?.take(500).orEmpty()
+                } else {
+                    ""
+                }
+                val role = nativeSummaryRole(view)
+                val actionable = view.isEnabled && (
+                    view.isClickable ||
+                        view.isLongClickable ||
+                        (view is EditText && view.isFocusable)
+                    )
+                val semantic = actionable ||
+                    text.isNotEmpty() ||
+                    contentDescription.isNotEmpty() ||
+                    role == "image" ||
+                    role == "textbox"
+                if (semantic) {
+                    val fallbackLabel = resourceId ?: if (actionable || role == "image" || role == "textbox") role else ""
+                    accumulator.offer(
+                        NativePageSummaryElement(
+                            id = "native-$windowIndex-$path",
+                            key = "native:$windowIndex:$path:${resourceId.orEmpty()}",
+                            label = if (secure) fallbackLabel else text.ifEmpty {
+                                contentDescription.ifEmpty { fallbackLabel }
+                            },
+                            text = text.takeIf { it.isNotEmpty() },
+                            contentDescription = contentDescription.takeIf { it.isNotEmpty() },
+                            resourceId = resourceId,
+                            className = view.javaClass.name,
+                            role = role,
+                            enabled = view.isEnabled,
+                            clickable = view.isClickable || view.isLongClickable,
+                            editable = view is EditText,
+                            actionable = actionable,
+                            secure = secure,
+                            bounds = NativePageSummaryBounds(
+                                left = location[0],
+                                top = location[1],
+                                right = location[0] + view.width,
+                                bottom = location[1] + view.height,
+                            ),
+                        ),
+                    )
+                }
+            }
+            collectVirtualAccessibilitySummary(
+                view = view,
+                accumulator = accumulator,
+                windowIndex = windowIndex,
+                viewPath = path,
+            )
+            if (view is ViewGroup && depth < 24) {
+                val rawChildren = if (includeRawTree) JSONArray() else null
+                for (index in 0 until view.childCount) {
+                    val child = collectNativePageSummary(
+                        activity = activity,
+                        view = view.getChildAt(index),
+                        accumulator = accumulator,
+                        counter = counter,
+                        resourceNames = resourceNames,
+                        windowIndex = windowIndex,
+                        path = "$path/$index",
+                        depth = depth + 1,
+                        parentEffectiveVisible = effectiveVisible,
+                        includeRawTree = includeRawTree,
+                    )
+                    if (child != null) rawChildren?.put(child)
+                }
+                rawJson?.put("children", rawChildren)
+            }
+            return rawJson
+        }
+
+        private fun collectVirtualAccessibilitySummary(
+            view: View,
+            accumulator: NativePageSummaryAccumulator,
+            windowIndex: Int,
+            viewPath: String,
+        ) {
+            if (view.accessibilityNodeProvider == null) return
+            if (Build.VERSION.SDK_INT < 34) {
+                accumulator.recordAccessibilityProvider(traversalSupported = false)
+                return
+            }
+            collectVirtualAccessibilitySummaryApi34(view, accumulator, windowIndex, viewPath)
+        }
+
+        @TargetApi(34)
+        @Suppress("DEPRECATION")
+        private fun collectVirtualAccessibilitySummaryApi34(
+            view: View,
+            accumulator: NativePageSummaryAccumulator,
+            windowIndex: Int,
+            viewPath: String,
+        ) {
+            accumulator.recordAccessibilityProvider(traversalSupported = true)
+            val root = try {
+                view.createAccessibilityNodeInfo()?.also {
+                    it.setQueryFromAppProcessEnabled(view, true)
+                }
+            } catch (_: RuntimeException) {
+                accumulator.markAccessibilityTraversalIncomplete()
+                null
+            }
+            if (root == null) {
+                accumulator.markAccessibilityTraversalIncomplete()
+                return
+            }
+
+            data class PendingNode(
+                val node: AccessibilityNodeInfo,
+                val path: String,
+                val depth: Int,
+            )
+
+            val pending = ArrayDeque<PendingNode>()
+            val visited = HashSet<AccessibilityNodeInfo>()
+            pending.addLast(PendingNode(root, path = "0", depth = 0))
+            try {
+                while (pending.isNotEmpty() && visited.size < maxNativeAccessibilityNodes) {
+                    val current = pending.removeFirst()
+                    if (!visited.add(current.node)) {
+                        current.node.recycle()
+                        accumulator.markAccessibilityTraversalIncomplete()
+                        continue
+                    }
+                    if (current.depth > 0) {
+                        offerAccessibilityNode(
+                            node = current.node,
+                            accumulator = accumulator,
+                            windowIndex = windowIndex,
+                            viewPath = viewPath,
+                            accessibilityPath = current.path,
+                        )
+                    }
+                    val childCount = try {
+                        current.node.childCount
+                    } catch (_: RuntimeException) {
+                        accumulator.markAccessibilityTraversalIncomplete()
+                        0
+                    }
+                    if (current.depth >= maxNativeAccessibilityDepth) {
+                        if (childCount > 0) accumulator.markAccessibilityTraversalIncomplete()
+                        continue
+                    }
+                    for (index in 0 until childCount) {
+                        if (visited.size + pending.size >= maxNativeAccessibilityNodes) {
+                            accumulator.markAccessibilityTraversalIncomplete()
+                            break
+                        }
+                        val child = try {
+                            current.node.getChild(index)
+                        } catch (_: RuntimeException) {
+                            accumulator.markAccessibilityTraversalIncomplete()
+                            null
+                        }
+                        if (child != null) {
+                            pending.addLast(PendingNode(child, "${current.path}/$index", current.depth + 1))
+                        } else {
+                            accumulator.markAccessibilityTraversalIncomplete()
+                        }
+                    }
+                }
+                if (pending.isNotEmpty()) accumulator.markAccessibilityTraversalIncomplete()
+            } finally {
+                pending.forEach { it.node.recycle() }
+                visited.forEach { it.recycle() }
+            }
+        }
+
+        @TargetApi(34)
+        private fun offerAccessibilityNode(
+            node: AccessibilityNodeInfo,
+            accumulator: NativePageSummaryAccumulator,
+            windowIndex: Int,
+            viewPath: String,
+            accessibilityPath: String,
+        ) {
+            val bounds = Rect()
+            node.getBoundsInScreen(bounds)
+            val resourceId = node.viewIdResourceName
+            val className = node.className?.toString().orEmpty()
+            val key = "native-a11y:$windowIndex:$viewPath:$accessibilityPath:${resourceId.orEmpty()}"
+            accumulator.visitAccessibilityNode(
+                NativePageSummaryStructure(
+                    key = key,
+                    className = className,
+                    resourceId = resourceId,
+                    visible = node.isVisibleToUser,
+                    enabled = node.isEnabled,
+                    clickable = node.isClickable || node.isLongClickable,
+                    focusable = node.isFocusable,
+                    focused = node.isFocused,
+                    selected = node.isSelected,
+                    bounds = NativePageSummaryBounds(bounds.left, bounds.top, bounds.right, bounds.bottom),
+                ),
+            )
+            if (!node.isVisibleToUser) return
+
+            val secure = node.isPassword || node.isAccessibilityDataSensitive
+            val text = if (secure) "" else normalizeNativeSummaryText(node.text)
+            val contentDescription = if (secure) "" else normalizeNativeSummaryText(node.contentDescription)
+            val role = nativeSummaryRole(node)
+            val clickable = node.isClickable || node.isLongClickable
+            val actionable = node.isEnabled && (clickable || (node.isEditable && node.isFocusable))
+            val semantic = actionable ||
+                text.isNotEmpty() ||
+                contentDescription.isNotEmpty() ||
+                role == "image" ||
+                role == "textbox"
+            if (!semantic) return
+
+            val fallbackLabel = resourceId ?: if (actionable || role == "image" || role == "textbox") role else ""
+            accumulator.offer(
+                NativePageSummaryElement(
+                    id = "native-a11y-$windowIndex-$viewPath-$accessibilityPath",
+                    key = key,
+                    label = if (secure) fallbackLabel else text.ifEmpty {
+                        contentDescription.ifEmpty { fallbackLabel }
+                    },
+                    text = text.takeIf { it.isNotEmpty() },
+                    contentDescription = contentDescription.takeIf { it.isNotEmpty() },
+                    resourceId = resourceId,
+                    className = className,
+                    role = role,
+                    enabled = node.isEnabled,
+                    clickable = clickable,
+                    editable = node.isEditable,
+                    actionable = actionable,
+                    secure = secure,
+                    bounds = NativePageSummaryBounds(bounds.left, bounds.top, bounds.right, bounds.bottom),
+                ),
+                source = NativePageSummarySource.ACCESSIBILITY,
+            )
+        }
+
+        private fun normalizeNativeSummaryText(value: CharSequence?): String {
+            return value?.toString()?.trim()?.replace(nativePageSummaryWhitespace, " ")?.take(500).orEmpty()
+        }
+
+        private fun nativeSummaryRole(view: View): String {
+            val type = view.javaClass.name.lowercase(Locale.ROOT)
+            return when {
+                view is EditText -> "textbox"
+                type.contains("switch") -> "switch"
+                type.contains("checkbox") -> "checkbox"
+                type.contains("radio") -> "radio"
+                type.contains("imagebutton") || type.endsWith("button") -> "button"
+                view is ImageView -> "image"
+                view is TextView -> "text"
+                view.isClickable || view.isLongClickable -> "control"
+                else -> "container"
+            }
+        }
+
+        private fun nativeSummaryRole(node: AccessibilityNodeInfo): String {
+            val type = node.className?.toString()?.lowercase(Locale.ROOT).orEmpty()
+            return when {
+                node.isEditable || type.contains("edittext") -> "textbox"
+                type.contains("switch") -> "switch"
+                type.contains("checkbox") -> "checkbox"
+                type.contains("radio") -> "radio"
+                type.contains("imagebutton") || type.endsWith("button") -> "button"
+                type.contains("imageview") -> "image"
+                type.contains("seekbar") || node.rangeInfo != null -> "slider"
+                type.contains("textview") -> "text"
+                node.isClickable || node.isLongClickable -> "control"
+                else -> "container"
+            }
+        }
+
+        private fun isSecureSummaryInput(view: View): Boolean {
+            if (view !is EditText) return false
+            if (view.transformationMethod is PasswordTransformationMethod) return true
+            val variation = view.inputType and InputType.TYPE_MASK_VARIATION
+            return variation == InputType.TYPE_TEXT_VARIATION_PASSWORD ||
+                variation == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD ||
+                variation == InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD ||
+                variation == InputType.TYPE_NUMBER_VARIATION_PASSWORD
         }
 
         private fun buildH5Dom(): JSONObject {
@@ -1277,11 +2065,16 @@ object AiAppBridge {
 
         private fun executeH5Script(body: String): JSONObject {
             val json = requestJson(body)
+            runtimeEpochMismatch(json)?.let { return it }
             val script = json.optString("script").trim()
             if (script.isEmpty()) {
                 return JSONObject()
                     .put("ok", false)
                     .put("error", "missing_script")
+            }
+            if (json.optString("actionId", "").isNotBlank()) {
+                val lease = registerActionLease(body)
+                if (!lease.optBoolean("ok")) return lease
             }
 
             val latch = CountDownLatch(1)
@@ -1546,6 +2339,7 @@ object AiAppBridge {
 
         private fun dispatchTap(body: String): JSONObject {
             val request = JSONObject(body.ifBlank { "{}" })
+            runtimeEpochMismatch(request)?.let { return it }
             val x = request.optDouble("x", Double.NaN).toFloat()
             val y = request.optDouble("y", Double.NaN).toFloat()
             val actionId = request.optString("actionId", "").takeIf { it.isNotBlank() }
@@ -1629,62 +2423,187 @@ object AiAppBridge {
 
         private fun dispatchInputText(body: String): JSONObject {
             val request = requestJson(body)
+            runtimeEpochMismatch(request)?.let { return it }
+            val actionId = request.optString("actionId", "").takeIf { it.isNotBlank() }
             val rawText = request.opt("text")
             if (!request.has("text") || rawText == null || rawText == JSONObject.NULL) {
                 return JSONObject()
                     .put("ok", false)
                     .put("error", "text_required")
+                    .put("actionId", actionId ?: JSONObject.NULL)
             }
             val text = rawText.toString()
             val x = request.optDouble("x", Double.NaN).toFloat()
             val y = request.optDouble("y", Double.NaN).toFloat()
             return runOnMainThread {
-                val activity = activity()
-                    ?: return@runOnMainThread JSONObject()
-                        .put("ok", false)
-                        .put("error", "no_current_activity")
-                val roots = windowRoots(activity)
-                val target = findInputTextTarget(roots, x, y)
-                    ?: return@runOnMainThread JSONObject()
-                        .put("ok", false)
-                        .put("error", "input_target_not_found")
-                        .put("message", "No enabled visible EditText was focused or matched by the requested coordinates.")
+                val response = CaptureActionContext.withActionId(actionId) {
+                    val activity = activity()
+                        ?: return@withActionId JSONObject()
+                            .put("ok", false)
+                            .put("error", "no_current_activity")
+                            .put("actionId", actionId ?: JSONObject.NULL)
+                    val roots = windowRoots(activity)
+                    val target = findInputTextTarget(roots, x, y)
+                        ?: return@withActionId JSONObject()
+                            .put("ok", false)
+                            .put("error", "input_target_not_found")
+                            .put("message", "No enabled visible EditText was focused or matched by the requested coordinates.")
+                            .put("actionId", actionId ?: JSONObject.NULL)
 
-                val requestedFocus = target.view.requestFocus()
-                target.view.setText(text)
-                target.view.setSelection(target.view.text?.length ?: 0)
-                uiObserver?.noteInput(
-                    inputLength = text.length,
-                    windowType = target.root.type,
-                    targetClassName = target.view.javaClass.name,
-                    targetResourceName = resourceName(activity, target.view.id).toString(),
-                )
-                JSONObject()
-                    .put("ok", true)
-                    .put("transport", "bridge")
-                    .put("source", "native-view")
-                    .put("text", text)
-                    .put("textLength", text.length)
-                    .put("requestedFocus", requestedFocus)
-                    .put("focused", target.view.isFocused)
-                    .put("windowType", target.root.type)
-                    .put("target", editTextToJson(activity, target.view))
-                    .put("updatedAtMs", System.currentTimeMillis())
+                    val requestedFocus = target.view.requestFocus()
+                    target.view.setText(text)
+                    target.view.setSelection(target.view.text?.length ?: 0)
+                    uiObserver?.noteInput(
+                        inputLength = text.length,
+                        windowType = target.root.type,
+                        targetClassName = target.view.javaClass.name,
+                        targetResourceName = resourceName(activity, target.view.id).toString(),
+                    )
+                    JSONObject()
+                        .put("ok", true)
+                        .put("transport", "bridge")
+                        .put("source", "native-view")
+                        .put("text", text)
+                        .put("textLength", text.length)
+                        .put("requestedFocus", requestedFocus)
+                        .put("focused", target.view.isFocused)
+                        .put("windowType", target.root.type)
+                        .put("target", editTextToJson(activity, target.view))
+                        .put("actionId", actionId ?: JSONObject.NULL)
+                        .put("updatedAtMs", System.currentTimeMillis())
+                }
+                CaptureActionContext.deferActionId(actionId) { clear -> mainHandler.post(clear) }
+                response
             }
         }
 
         private fun dispatchFlutterAction(body: String): JSONObject {
+            val request = requestJson(body)
+            runtimeEpochMismatch(request)?.let { return it }
+            val actionId = request.optString("actionId", "").takeIf { it.isNotBlank() }
             val handler = flutterActionHandler
                 ?: return JSONObject()
                     .put("ok", false)
                     .put("error", "flutter_action_handler_absent")
+                    .put("actionId", actionId ?: JSONObject.NULL)
+            val clearMainThreadAction = installMainThreadActionId(actionId)
             return try {
-                JSONObject(handler.handle(body.ifBlank { "{}" }))
+                val response = CaptureActionContext.withActionId(actionId) {
+                    JSONObject(handler.handle(request.toString()))
+                }
+                if (!response.has("actionId")) {
+                    response.put("actionId", actionId ?: JSONObject.NULL)
+                }
+                response
             } catch (error: Throwable) {
                 JSONObject()
                     .put("ok", false)
                     .put("error", error.toString())
+                    .put("actionId", actionId ?: JSONObject.NULL)
+            } finally {
+                clearMainThreadAction?.let { clear -> mainHandler.post(clear) }
             }
+        }
+
+        private fun registerActionLease(body: String): JSONObject {
+            val request = requestJson(body)
+            runtimeEpochMismatch(request)?.let { return it }
+            val actionId = request.optString("actionId", "").trim()
+            if (actionId.isEmpty()) {
+                return JSONObject().put("ok", false).put("error", "action_id_required")
+            }
+            val durationMs = request.optLong("durationMs", 2_000L).coerceIn(100L, 5_000L)
+            val clear = installMainThreadActionId(actionId)
+                ?: return JSONObject()
+                    .put("ok", false)
+                    .put("error", "main_thread_action_lease_unavailable")
+                    .put("actionId", actionId)
+            mainHandler.postDelayed(clear, durationMs)
+            return JSONObject()
+                .put("ok", true)
+                .put("actionId", actionId)
+                .put("durationMs", durationMs)
+                .put("expiresAtMs", System.currentTimeMillis() + durationMs)
+        }
+
+        /**
+         * Flutter dispatch hops from the bridge thread to the Android main thread inside the
+         * plugin. Install the action lease before invoking the handler, then clear it after the
+         * handler has completed so UI callbacks queued by that action retain correlation.
+         */
+        private fun installMainThreadActionId(actionId: String?): (() -> Unit)? {
+            if (actionId.isNullOrBlank()) return null
+            val latch = CountDownLatch(1)
+            val clear = AtomicReference<(() -> Unit)?>()
+            val cancelled = AtomicBoolean(false)
+            val posted = mainHandler.post {
+                CaptureActionContext.deferActionId(actionId) { callback ->
+                    if (cancelled.get()) {
+                        callback()
+                        false
+                    } else {
+                        clear.set(callback)
+                        if (cancelled.get()) {
+                            clear.compareAndSet(callback, null)
+                            callback()
+                            false
+                        } else {
+                            true
+                        }
+                    }
+                }
+                latch.countDown()
+            }
+            if (!posted) return null
+            return try {
+                if (latch.await(mainThreadTimeoutMs, TimeUnit.MILLISECONDS)) {
+                    clear.get()
+                } else {
+                    cancelled.set(true)
+                    clear.getAndSet(null)?.let { callback -> mainHandler.post(callback) }
+                    null
+                }
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                cancelled.set(true)
+                clear.getAndSet(null)?.let { callback -> mainHandler.post(callback) }
+                null
+            }
+        }
+
+        private fun runtimeEpochMismatch(request: JSONObject): JSONObject? {
+            val expectedPackageName = request.optString("expectedPackageName", "").trim()
+            if (expectedPackageName.isNotEmpty() && expectedPackageName != context.packageName) {
+                return JSONObject()
+                    .put("ok", false)
+                    .put("error", "runtime_package_mismatch")
+                    .put("expectedPackageName", expectedPackageName)
+                    .put("actualPackageName", context.packageName)
+                    .put("actionId", request.optString("actionId", "").takeIf { it.isNotBlank() } ?: JSONObject.NULL)
+            }
+            val expected = request.optString("runtimeEpoch", "").trim()
+            if (expected.isEmpty() || expected == runtimeEpoch) return null
+            return JSONObject()
+                .put("ok", false)
+                .put("error", "runtime_epoch_mismatch")
+                .put("expectedRuntimeEpoch", expected)
+                .put("actualRuntimeEpoch", runtimeEpoch)
+                .put("actionId", request.optString("actionId", "").takeIf { it.isNotBlank() } ?: JSONObject.NULL)
+        }
+
+        private fun withRuntimeIdentity(response: JSONObject): JSONObject {
+            if (!response.has("app")) {
+                response.put("app", JSONObject().put("packageName", context.packageName))
+            }
+            if (!response.has("debugBridge")) {
+                response.put(
+                    "debugBridge",
+                    JSONObject()
+                        .put("runtimeEpoch", runtimeEpoch)
+                        .put("port", activePort.get()),
+                )
+            }
+            return response
         }
 
         private fun viewToJson(
@@ -1854,41 +2773,54 @@ object AiAppBridge {
 
         private fun windowRoots(activity: Activity): List<WindowRoot> {
             val activityRoot = activity.window?.decorView ?: return emptyList()
-            val roots = mutableListOf<WindowRoot>()
-            val seen = Collections.newSetFromMap(IdentityHashMap<View, Boolean>())
-            reflectWindowRoots().forEach { root ->
-                if (root.width <= 0 || root.height <= 0 || !seen.add(root)) {
-                    return@forEach
-                }
-                roots.add(
+            val activityCandidate = windowRootCandidate(activity, activityRoot)
+            val candidates = reflectWindowRoots().map { root ->
+                windowRootCandidate(activity, root)
+            }
+            return selectForegroundWindowRoots(activityCandidate, candidates).map { candidate ->
+                val root = candidate.root
+                if (root === activityRoot) {
                     WindowRoot(
                         root = root,
                         bounds = boundsForView(root),
-                        type = windowRootType(root, root === activityRoot),
-                        activityDecor = root === activityRoot,
-                    ),
-                )
-            }
-            if (seen.add(activityRoot)) {
-                roots.add(
-                    WindowRoot(
-                        root = activityRoot,
-                        bounds = boundsForView(activityRoot),
                         type = "activity",
                         activityDecor = true,
-                    ),
-                )
-            }
-            return roots.ifEmpty {
-                listOf(
+                    )
+                } else {
                     WindowRoot(
-                        root = activityRoot,
-                        bounds = boundsForView(activityRoot),
-                        type = "activity",
-                        activityDecor = true,
-                    ),
-                )
+                        root = root,
+                        bounds = boundsForView(root),
+                        type = windowRootType(root, activityDecor = false),
+                        activityDecor = false,
+                    )
+                }
             }
+        }
+
+        private fun windowRootCandidate(
+            activity: Activity,
+            root: View,
+        ): ForegroundWindowRootCandidate<View> {
+            val layoutToken = (root.layoutParams as? WindowManager.LayoutParams)?.token
+            return ForegroundWindowRootCandidate(
+                root = root,
+                attached = root.isAttachedToWindow,
+                hasBounds = root.width > 0 && root.height > 0,
+                ownedByActivityContext = contextBelongsToActivity(root.context, activity),
+                applicationWindowToken = root.applicationWindowToken,
+                windowToken = root.windowToken,
+                layoutToken = layoutToken,
+            )
+        }
+
+        private fun contextBelongsToActivity(context: Context?, activity: Activity): Boolean {
+            var current = context
+            val seen = Collections.newSetFromMap(IdentityHashMap<Context, Boolean>())
+            while (current != null && seen.add(current)) {
+                if (current === activity) return true
+                current = (current as? ContextWrapper)?.baseContext
+            }
+            return false
         }
 
         private fun reflectWindowRoots(): List<View> {
@@ -1989,7 +2921,7 @@ object AiAppBridge {
         }
 
         private fun resourceName(activity: Activity, id: Int): Any {
-            if (id == View.NO_ID) {
+            if (!isPackagedResourceId(id)) {
                 return JSONObject.NULL
             }
             return try {
@@ -2039,12 +2971,15 @@ object AiAppBridge {
         }
     }
 
-        private data class HttpRequest(
+    private data class HttpRequest(
         val method: String,
         val path: String,
         val query: Map<String, String>,
         val body: String,
-    )
+    ) {
+        val persisted: Boolean
+            get() = query["persisted"]?.equals("true", ignoreCase = true) == true
+    }
 
     private data class ScreenshotTarget(
         val window: Window,

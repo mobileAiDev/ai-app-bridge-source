@@ -15,8 +15,26 @@ let package = Package(
     ],
     targets: [
         .target(
+            name: "SegmentedFactStoreC",
+            path: "native/segmented-fact-store",
+            sources: ["src/sfs.c"],
+            publicHeadersPath: "include"
+        ),
+        .target(
+            name: "AiAppBridgeFactStoreC",
+            dependencies: ["SegmentedFactStoreC"],
+            path: "ios/ai-app-bridge-ios/Sources/AiAppBridgeFactStoreC",
+            publicHeadersPath: "include"
+        ),
+        .target(
             name: "AiAppBridgeIOS",
+            dependencies: ["AiAppBridgeFactStoreC"],
             path: "ios/ai-app-bridge-ios/Sources/AiAppBridgeIOS"
+        ),
+        .testTarget(
+            name: "AiAppBridgeIOSTests",
+            dependencies: ["AiAppBridgeIOS"],
+            path: "ios/ai-app-bridge-ios/Tests/AiAppBridgeIOSTests"
         )
     ]
 )

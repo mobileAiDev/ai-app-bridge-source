@@ -84,6 +84,46 @@ class UiObservationLogicTest {
     }
 
     @Test
+    fun generatedComposeViewIdsAreNotLookedUpAsPackagedResources() {
+        assertFalse(isPackagedResourceId(-1))
+        assertFalse(isPackagedResourceId(1))
+        assertFalse(isPackagedResourceId(4))
+        assertFalse(isPackagedResourceId(0x00ff_ffff))
+        assertTrue(isPackagedResourceId(0x0101_0000))
+        assertTrue(isPackagedResourceId(0x7f01_0000))
+    }
+
+    @Test
+    fun drawOnlyInvalidationsStaySuppressedWhileObservableAndActionAnimationSamplesRemainAvailable() {
+        assertFalse(shouldEmitRenderObservation(null, false, Long.MIN_VALUE, 100L, 5_000L))
+        assertTrue(shouldEmitRenderObservation(null, true, Long.MIN_VALUE, 100L, 5_000L))
+        assertFalse(shouldEmitRenderObservation(null, true, 100L, 4_999L, 5_000L))
+        assertTrue(shouldEmitRenderObservation(null, true, 100L, 5_100L, 5_000L))
+        assertTrue(shouldEmitRenderObservation("action-1", false, 100L, 101L, 5_000L))
+    }
+
+    @Test
+    fun renderOnlyChangesDoNotArmStableButLaterSemanticChangesStillDo() {
+        val tracker = UiStabilityTracker(stableAfterMs = 350L)
+        val initial = fingerprint(alpha = 1f, translationX = 0f)
+        val cursorBlink = fingerprint(alpha = 0.8f, translationX = 0f)
+        val semantic = fingerprint(
+            alpha = 0.8f,
+            translationX = 0f,
+            semanticTextDigest = "semantic-change",
+            semanticTextLength = 1,
+        )
+
+        assertNull(tracker.observe(initial, nowMs = 0L))
+        assertEquals(UiObservationSignalKind.CHANGED, tracker.observe(cursorBlink, nowMs = 100L)?.kind)
+        tracker.suppressStableForCurrentChange()
+        assertNull(tracker.poll(nowMs = 1_000L))
+
+        assertEquals(UiObservationSignalKind.CHANGED, tracker.observe(semantic, nowMs = 1_100L)?.kind)
+        assertEquals(UiObservationSignalKind.STABLE, tracker.poll(nowMs = 1_500L)?.kind)
+    }
+
+    @Test
     fun captureActionContextBindsAndRestoresNestedRuntimeActions() {
         assertNull(CaptureActionContext.currentActionId())
         val restored = CaptureActionContext.withActionId("outer-action") {

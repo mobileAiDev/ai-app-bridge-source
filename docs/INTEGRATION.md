@@ -6,7 +6,7 @@ AI App Bridge supports Android native apps, Android WebView/H5/CDP, Flutter
 apps on Android and iOS, iOS native apps via `AiAppBridgeIOS` plus
 WebDriverAgent/XCUITest, WKWebView, and desktop Web Bridge sessions.
 
-The MCP server defaults to a compact surface with two tools:
+The MCP server has one canonical surface with two tools:
 
 - `capabilities` lists supported targets, domains, commands, and optional arguments.
 - `run` executes a command from the capability index.
@@ -15,6 +15,23 @@ Command domains are `core`, `app`, `action`, `flutter`, `webview`, `ios`,
 `web`, `diagnostics`, and `advanced`. Use `packageName` or explicit `port` for
 Android app commands, `bundleId` plus `deviceId` when needed for iOS commands,
 and `sessionId` plus optional `targetId` for Web Bridge commands.
+
+High-level command names are syntax inside `run`; they are not direct MCP tools
+or an alternate execution entry. Every normal object result has mandatory
+`_feedback`, with `auto` for immediate mechanical evidence and `full` for an
+additional bounded correlated-UI wait. The system reports facts; the agent
+decides whether the business goal succeeded.
+
+`intent`, `batch`, and high-level proxies such as `install-apk` create
+observable operations. Both `managed` and `autonomous` modes persist progress
+and accept live `execution` status, decide, pause, resume, and cancel control.
+Autonomous mode accelerates agent-approved steps; it does not bypass evidence
+or become an opaque synchronous path.
+
+All fact payloads are stored in segmented mmap. Android, iOS, and Host stores
+have local budgets and partition quotas. Host SQLite is a separate 1 GiB
+rebuildable query projection; it does not store authoritative payloads and does
+not share mmap quota or eviction.
 
 ## Android
 
@@ -114,26 +131,30 @@ The runtime exposes app-level evidence over HTTP from the first available port s
 
 Full iOS control also requires XCUITest/WebDriverAgent. The app runtime provides structured evidence from inside the app; WDA provides system-level actions and external UI tree access, including taps, text input, swipes, screenshots, permission dialogs, and UI outside the app process.
 
-```bash
-ai-app-bridge ios-devices
-ai-app-bridge ios-doctor --device-id <device-or-udid> --bundle-id <ios.bundle.id>
-ai-app-bridge ios-setup --device-id <device-or-udid> --bundle-id <ios.bundle.id> --team-id <APPLE_TEAM_ID> --start-wda
-ai-app-bridge ios-status --device-id <device-or-udid> --bundle-id <ios.bundle.id>
-ai-app-bridge ios-tap --bundle-id <ios.bundle.id> --tap-x 120 --tap-y 360 --wda-url <wda-url-from-setup>
-ai-app-bridge ios-input --bundle-id <ios.bundle.id> --accessibility-id <field-accessibility-id> --clear-first --text "hello" --wda-url <wda-url-from-setup>
+```json
+{ "command": "ios-devices" }
+{ "command": "ios-doctor", "deviceId": "<device-or-udid>", "bundleId": "<ios.bundle.id>" }
+{ "command": "ios-setup", "deviceId": "<device-or-udid>", "bundleId": "<ios.bundle.id>", "arguments": { "teamId": "<APPLE_TEAM_ID>", "startWda": true } }
+{ "command": "ios-status", "deviceId": "<device-or-udid>", "bundleId": "<ios.bundle.id>" }
+{ "command": "ios-tap", "bundleId": "<ios.bundle.id>", "arguments": { "tapX": 120, "tapY": 360, "wdaUrl": "<wda-url-from-setup>" } }
+{ "command": "ios-input", "bundleId": "<ios.bundle.id>", "arguments": { "accessibilityId": "<field-accessibility-id>", "clearFirst": true, "text": "hello", "wdaUrl": "<wda-url-from-setup>" } }
 ```
 
-If WDA is not already running, `ios-setup` can attempt to start the CLI-vendored
-`appium-webdriveragent` project when the signing team is supplied. Use
-`--wda-bundle-id` only when your Apple team needs a different unique bundle id.
+If WDA is not already running, `ios-setup` can attempt to start the desktop
+package's `appium-webdriveragent` project when the signing team is supplied. Use
+`wdaBundleId` only when your Apple team needs a different unique bundle id.
 
-```bash
-ai-app-bridge ios-setup \
-  --device-id <device-or-udid> \
-  --bundle-id <ios.bundle.id> \
-  --team-id <APPLE_TEAM_ID> \
-  --wda-bundle-id io.example.unique.wda \
-  --start-wda
+```json
+{
+  "command": "ios-setup",
+  "deviceId": "<device-or-udid>",
+  "bundleId": "<ios.bundle.id>",
+  "arguments": {
+    "teamId": "<APPLE_TEAM_ID>",
+    "wdaBundleId": "io.example.unique.wda",
+    "startWda": true
+  }
+}
 ```
 
 The command intentionally stops with structured errors for missing Developer Mode, unavailable developer disk image services, missing signing team, or unreachable WDA. Do not treat those errors as optional if the target requires full-control iOS support.
@@ -209,22 +230,34 @@ whitelisted page commands.
 
 ## Desktop / MCP
 
-```bash
-npm install -g @mobileaidev/ai-app-bridge
-
-ai-app-bridge status --package-name <android.package>
-ai-app-bridge webview-pages --package-name <android.package>
-ai-app-bridge webview-network --package-name <android.package> --duration-ms 3000
-ai-app-bridge ios-doctor --device-id <device-or-udid> --bundle-id <ios.bundle.id>
-ai-app-bridge-mcp --help
-ai-app-bridge-mcp
-```
+Install `@mobileaidev/ai-app-bridge`, configure `ai-app-bridge-mcp` as the MCP
+server, then use `capabilities` and `run`. The raw Node dispatcher in this
+repository is an internal provider/test seam, not another public interface.
 
 The desktop tool owns ADB port forwarding, UIAutomator, devicectl, WDA HTTP
 calls, screenshots, input, permission dialogs, the Web Bridge session provider,
 and MCP transport.
 For debuggable WebViews with WebView debugging enabled, it can also attach to
 the WebView DevTools socket and collect CDP Network and console events.
+
+The published desktop npm package vendors a pinned `appium-uiautomator2-server`
+dependency. On first use, the provider verifies and, when necessary, installs
+the server and test APKs with ADB, then keeps the instrumentation session warm
+for later UIA captures. Both Android packages are separate test packages with
+no launcher activity, so they add no launcher icon. An already authorized ADB
+host normally installs them without standard Package Installer UI; OEM USB
+install or security-scan policy may still require confirmation. They cannot be
+merged into the target runtime SDK while retaining cross-app control because
+Android instrumentation requires a separate package identity. The in-app
+runtime remains the fast, app-owned semantic source; UiAutomator2 covers
+black-box and system surfaces.
+
+ADB transport recovery after a timed-out shell command is opt-in. It is disabled
+by default because `adb reconnect` invalidates the device's existing forwards and
+warm provider sessions. Read-only `page-summary` channels and explicitly enabled
+background observers never reconnect the transport when one evidence source
+times out. Set `AI_APP_BRIDGE_ADB_TIMEOUT_RECOVERY=true` or pass
+`--adb-timeout-recovery true` only when an explicit recovery policy is desired.
 
 ## Compatibility Notes
 
@@ -239,5 +272,5 @@ the WebView DevTools socket and collect CDP Network and console events.
 ### iOS
 - **Xcode / Device Requirements**: Full-control iOS validation requires Xcode, a trusted/unlocked physical device, Developer Mode enabled, and developer disk image services available through `xcrun devicectl`.
 - **WDA Signing**: WebDriverAgentRunner must be signed for the target device. A paid developer account is not required just to publish a Swift package, but local WDA signing still needs an Apple account/team configured in Xcode.
-- **Runtime Port Discovery**: The Swift runtime writes `Documents/ai_app_bridge_port.json`. The CLI reads it through `devicectl` when possible, or accepts `--ios-host`, `--ios-port`, or `--runtime-url` explicitly.
+- **Runtime Port Discovery**: The Swift runtime writes `Documents/ai_app_bridge_port.json`. The desktop provider reads it through `devicectl` when possible, or accepts explicit `iosHost`, `iosPort`, or `runtimeUrl` arguments through MCP `run`.
 - **Flutter iOS Publishing**: The pub package vendors the iOS Swift runtime sources inside the plugin, so Flutter consumers only add `ai_app_bridge_flutter`. Native iOS consumers use the GitHub SwiftPM package/tag directly.

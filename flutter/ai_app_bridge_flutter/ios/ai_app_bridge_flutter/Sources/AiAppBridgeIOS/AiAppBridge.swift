@@ -13,6 +13,7 @@ public final class AiAppBridge {
     private let maxPortAttempts: UInt16 = 50
     private let bridgeVersion = "0.2.11"
     private let runtimeEpoch = UUID().uuidString
+    private var factStoreGeneration: UInt64 = 0
     private let captureQueue = DispatchQueue(label: "io.github.mobileaidev.aiappbridge.ios.capture")
     private let serverQueue = DispatchQueue(label: "io.github.mobileaidev.aiappbridge.ios.server")
     private let maxLogEntries = 300
@@ -37,6 +38,12 @@ public final class AiAppBridge {
     private var networkEntries: [[String: Any]] = []
     private var eventEntries: [[String: Any]] = []
     private var stateEntries: [String: [String: Any]] = [:]
+    private var actionLease: RuntimeActionLease?
+    private var observationController = ObservationRuntimeController()
+    private let observationFactStoreLifecycle = ObservationFactStoreLifecycle()
+    private lazy var persistedFactQuery = PersistedFactQueryService(
+        cursorScope: "ios:\(runtimeEpoch):\(factStoreGeneration)"
+    )
     #if DEBUG
     private var uiObserver: AiAppBridgeUiObserver?
     #endif
@@ -45,13 +52,14 @@ public final class AiAppBridge {
 
     public func start(appName: String = "") {
         #if DEBUG
-        captureQueue.sync {
+        let observationTransition = captureQueue.sync {
             if !appName.isEmpty {
                 self.appName = appName
             }
+            return observationController.onBridgeStarted()
         }
         runOnMain { [weak self] in
-            self?.startUiObservationIfNeeded()
+            self?.applyObservationTransition(observationTransition)
         }
         serverQueue.async {
             self.startServerIfNeeded()
@@ -59,18 +67,81 @@ public final class AiAppBridge {
         #endif
     }
 
+    /// Configures observation independently from the local bridge server.
+    public func configureObservation(
+        mode: AiAppBridgeObservationMode,
+        channels: AiAppBridgeObservationChannels = AiAppBridgeObservationChannels()
+    ) {
+        #if DEBUG
+        let transition = captureQueue.sync {
+            observationController.configure(mode: mode, channels: channels)
+        }
+        runOnMain { [weak self] in
+            self?.applyObservationTransition(transition)
+        }
+        #endif
+    }
+
+    /// Starts the UI observation channel without starting or changing the bridge server.
+    public func startObservation() {
+        configureObservation(mode: .on, channels: .init(ui: true))
+    }
+
+    /// Stops observation without stopping or changing the bridge server.
+    public func stopObservation() {
+        #if DEBUG
+        let channels = captureQueue.sync { observationController.channels }
+        configureObservation(mode: .off, channels: channels)
+        #endif
+    }
+
     #if DEBUG
+    private func applyObservationTransition(_ transition: ObservationTransition) {
+        precondition(Thread.isMainThread, "iOS observation transitions must run on the main thread")
+        switch transition {
+        case .start:
+            observationFactStoreLifecycle.start(MobileFactStoreProfiles.defaultConfiguration())
+        case .stop:
+            observationFactStoreLifecycle.stop()
+        case .none:
+            let running = captureQueue.sync { observationController.isRunning }
+            if running {
+                observationFactStoreLifecycle.start(MobileFactStoreProfiles.defaultConfiguration())
+            }
+        }
+        let observation = captureQueue.sync {
+            (running: observationController.isRunning, ui: observationController.channels.ui)
+        }
+        if observation.running && observation.ui {
+            startUiObservationIfNeeded()
+        } else {
+            uiObserver?.stop()
+        }
+    }
+
     private func startUiObservationIfNeeded() {
         precondition(Thread.isMainThread, "iOS UI observation must start on the main thread")
         if uiObserver == nil {
-            uiObserver = AiAppBridgeUiObserver { [weak self] category, name, data in
-                guard let self else { return }
-                _ = self.recordEventPayload([
-                    "category": category,
-                    "name": name,
-                    "data": data
-                ], source: "ios-ui-observer")
-            }
+            uiObserver = AiAppBridgeUiObserver(
+                eventSink: { [weak self] category, name, data in
+                    guard let self else { return }
+                    _ = self.recordEventPayload([
+                        "category": category,
+                        "name": name,
+                        "data": data
+                    ], source: "ios-ui-observer")
+                },
+                factBuilder: { [weak self] category, name, data in
+                    guard let self else { return nil }
+                    return try? SanitizedFactPayload.observation(
+                        context: self.mobileFactContext(),
+                        category: category,
+                        name: name,
+                        data: data
+                    )
+                },
+                factSink: IOSObservationFactStoreRegistry.enqueue
+            )
         }
         uiObserver?.start()
     }
@@ -240,19 +311,41 @@ public final class AiAppBridge {
         case ("GET", "/v1/screenshot"):
             runOnMain { completion(200, self.buildScreenshot()) }
         case ("GET", "/v1/logs"):
-            completion(200, buildCaptureResponse(type: "logs", query: request.query, source: logEntries))
+            completion(
+                200,
+                request.persisted
+                    ? persistedFactQuery.query(type: "logs", query: request.query)
+                    : buildCaptureResponse(type: "logs", query: request.query, source: logEntries)
+            )
         case ("GET", "/v1/network"):
-            completion(200, buildCaptureResponse(type: "network", query: request.query, source: networkEntries))
+            completion(
+                200,
+                request.persisted
+                    ? persistedFactQuery.query(type: "network", query: request.query)
+                    : buildCaptureResponse(type: "network", query: request.query, source: networkEntries)
+            )
         case ("GET", "/v1/state"):
-            completion(200, buildStateResponse(query: request.query))
+            completion(
+                200,
+                request.persisted
+                    ? persistedFactQuery.query(type: "state", query: request.query)
+                    : buildStateResponse(query: request.query)
+            )
         case ("GET", "/v1/events"):
-            completion(200, buildCaptureResponse(type: "events", query: request.query, source: eventEntries))
+            completion(
+                200,
+                request.persisted
+                    ? persistedFactQuery.query(type: "events", query: request.query)
+                    : buildCaptureResponse(type: "events", query: request.query, source: eventEntries)
+            )
         case ("GET", "/v1/h5/dom"):
             runOnMain { self.buildH5Dom(completion: { completion(200, $0) }) }
         case ("POST", "/v1/h5/eval"):
-            runOnMain { self.executeH5Script(body: request.body, completion: { completion(200, $0) }) }
+            runOnMain { self.executeH5Script(body: request.body, completion: { completion(200, self.withRuntimeIdentity($0)) }) }
         case ("POST", "/v1/flutter/action"):
-            completion(200, dispatchFlutterAction(body: request.body))
+            completion(200, withRuntimeIdentity(dispatchFlutterAction(body: request.body)))
+        case ("POST", "/v1/action/lease"):
+            completion(200, withRuntimeIdentity(registerActionLease(body: request.body)))
         case ("POST", "/v1/flutter/snapshot"):
             updateFlutterSnapshot(request.body)
             completion(200, ["ok": true])
@@ -265,13 +358,13 @@ public final class AiAppBridge {
         case ("POST", "/v1/events"):
             completion(200, postEvent(body: request.body))
         case ("POST", "/v1/action/tap"), ("POST", "/v1/action/input-text"):
-            completion(200, [
+            completion(200, withRuntimeIdentity([
                 "ok": false,
                 "error": "ios_runtime_action_unsupported",
                 "message": "Use the desktop iOS provider with WebDriverAgent for full-control actions."
-            ])
+            ]))
         case ("POST", "/v1/app/clear-data"):
-            completion(200, clearRuntimeData())
+            completion(200, withRuntimeIdentity(clearRuntimeData(body: request.body)))
         default:
             completion(404, ["ok": false, "error": "not_found"])
         }
@@ -308,6 +401,8 @@ public final class AiAppBridge {
                 "current": String(describing: type(of: Self.keyWindow()?.rootViewController ?? UIViewController()))
             ],
             "capture": captureCounts(),
+            "observation": observationStatus(),
+            "factStore": factStoreStatus(),
             "flutter": flutter,
             "updatedAtMs": Self.nowMs()
         ]
@@ -456,10 +551,21 @@ public final class AiAppBridge {
             completion(["ok": false, "error": "no_webview"])
             return
         }
-        let payload = Self.parseJson(body) as? [String: Any]
-        guard let script = payload?["script"] as? String, !script.isEmpty else {
+        let payload = Self.parseJson(body) as? [String: Any] ?? [:]
+        guard let script = payload["script"] as? String, !script.isEmpty else {
             completion(["ok": false, "error": "script_required"])
             return
+        }
+        if let mismatch = runtimeEpochMismatch(payload) {
+            completion(mismatch)
+            return
+        }
+        if payload["actionId"] != nil {
+            let lease = registerActionLease(payload: payload)
+            if lease["ok"] as? Bool != true {
+                completion(lease)
+                return
+            }
         }
         if #available(iOS 16.4, *) {
             webView.isInspectable = true
@@ -497,6 +603,12 @@ public final class AiAppBridge {
     }
 
     private func dispatchFlutterAction(body: String) -> [String: Any] {
+        let payload = Self.parseJson(body) as? [String: Any] ?? [:]
+        if let mismatch = runtimeEpochMismatch(payload) { return mismatch }
+        if payload["actionId"] != nil {
+            let lease = registerActionLease(payload: payload)
+            if lease["ok"] as? Bool != true { return lease }
+        }
         let handler = captureQueue.sync { flutterActionHandler }
         guard let handler else {
             return ["ok": false, "error": "flutter_action_handler_absent"]
@@ -506,6 +618,75 @@ public final class AiAppBridge {
             return json
         }
         return ["ok": true, "value": response]
+    }
+
+    private func registerActionLease(body: String) -> [String: Any] {
+        registerActionLease(payload: Self.parseJson(body) as? [String: Any] ?? [:])
+    }
+
+    private func registerActionLease(payload: [String: Any]) -> [String: Any] {
+        if let mismatch = runtimeEpochMismatch(payload) { return mismatch }
+        let actionId = string(payload["actionId"], fallback: "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !actionId.isEmpty else { return ["ok": false, "error": "action_id_required"] }
+        let durationMs = min(max(int64(payload["durationMs"], fallback: 2_000), 100), 5_000)
+        let expiresAtMs = Self.nowMs() + durationMs
+        captureQueue.sync {
+            actionLease = RuntimeActionLease(actionId: actionId, expiresAtMs: expiresAtMs)
+        }
+        return [
+            "ok": true,
+            "actionId": actionId,
+            "durationMs": durationMs,
+            "expiresAtMs": expiresAtMs
+        ]
+    }
+
+    private func runtimeEpochMismatch(_ payload: [String: Any]) -> [String: Any]? {
+        let expectedBundleId = string(payload["expectedBundleId"], fallback: "")
+        let actualBundleId = Bundle.main.bundleIdentifier ?? ""
+        if !expectedBundleId.isEmpty, expectedBundleId != actualBundleId {
+            return [
+                "ok": false,
+                "error": "runtime_bundle_mismatch",
+                "expectedBundleId": expectedBundleId,
+                "actualBundleId": actualBundleId,
+                "actionId": payload["actionId"] ?? NSNull()
+            ]
+        }
+        let expected = string(payload["runtimeEpoch"], fallback: "")
+        guard !expected.isEmpty, expected != runtimeEpoch else { return nil }
+        return [
+            "ok": false,
+            "error": "runtime_epoch_mismatch",
+            "expectedRuntimeEpoch": expected,
+            "actualRuntimeEpoch": runtimeEpoch,
+            "actionId": payload["actionId"] ?? NSNull()
+        ]
+    }
+
+    private func activeActionId() -> String? {
+        captureQueue.sync {
+            guard let lease = actionLease else { return nil }
+            if lease.expiresAtMs < Self.nowMs() {
+                actionLease = nil
+                return nil
+            }
+            return lease.actionId
+        }
+    }
+
+    private func withRuntimeIdentity(_ response: [String: Any]) -> [String: Any] {
+        var result = response
+        if result["app"] == nil {
+            result["app"] = ["bundleId": Bundle.main.bundleIdentifier ?? ""]
+        }
+        if result["debugBridge"] == nil {
+            result["debugBridge"] = [
+                "runtimeEpoch": runtimeEpoch,
+                "port": Int(activePort)
+            ]
+        }
+        return result
     }
 
     private func postLog(body: String) -> [String: Any] {
@@ -525,16 +706,20 @@ public final class AiAppBridge {
     }
 
     private func recordLogPayload(_ payload: [String: Any], source: String) -> [String: Any] {
-        let details: [String: Any] = [
+        var details: [String: Any] = [
             "level": string(payload["level"], fallback: "info"),
             "tag": string(payload["tag"], fallback: ""),
             "message": boundedString(string(payload["message"], fallback: ""), max: 4_000),
             "data": payload["data"] ?? NSNull()
         ]
+        if let actionId = actionId(for: payload) { details["actionId"] = actionId }
         let event = captureQueue.sync {
             let event = captureEvent(source: source).merging(details) { _, new in new }
             boundedAppend(&logEntries, event, maxSize: maxLogEntries)
             return event
+        }
+        persistMobileFact(event) { context in
+            try SanitizedFactPayload.log(context: context, record: event)
         }
         return ["ok": true, "record": event]
     }
@@ -558,10 +743,14 @@ public final class AiAppBridge {
         if let error = payload["error"] as? String, !error.isEmpty {
             details["error"] = error
         }
+        if let actionId = actionId(for: payload) { details["actionId"] = actionId }
         let event = captureQueue.sync {
             let event = captureEvent(source: source).merging(details) { _, new in new }
             boundedAppend(&networkEntries, event, maxSize: maxNetworkEntries)
             return event
+        }
+        persistMobileFact(event) { context in
+            try SanitizedFactPayload.network(context: context, record: event)
         }
         return ["ok": true, "record": event]
     }
@@ -570,32 +759,76 @@ public final class AiAppBridge {
         let namespace = string(payload["namespace"], fallback: "app")
         let key = string(payload["key"], fallback: "")
         let stateKey = "\(namespace):\(key)"
-        let details: [String: Any] = [
+        var details: [String: Any] = [
             "namespace": namespace,
             "key": key,
             "value": redactJsonValue(payload["value"] ?? NSNull()),
             "stateKey": stateKey
         ]
+        if let actionId = actionId(for: payload) { details["actionId"] = actionId }
         let event = captureQueue.sync {
             let event = captureEvent(source: source).merging(details) { _, new in new }
             stateEntries[stateKey] = event
             return event
         }
+        persistMobileFact(event) { context in
+            try SanitizedFactPayload.state(context: context, record: event)
+        }
         return ["ok": true, "record": event]
     }
 
     private func recordEventPayload(_ payload: [String: Any], source: String) -> [String: Any] {
-        let details: [String: Any] = [
+        var details: [String: Any] = [
             "category": string(payload["category"], fallback: "app"),
             "name": string(payload["name"], fallback: ""),
             "data": redactJsonValue(payload["data"] ?? NSNull())
         ]
-        let event = captureQueue.sync {
+        if let actionId = actionId(for: payload) { details["actionId"] = actionId }
+        let result = captureQueue.sync { () -> (event: [String: Any], persist: Bool) in
             let event = captureEvent(source: source).merging(details) { _, new in new }
             boundedAppend(&eventEntries, event, maxSize: maxEventEntries)
-            return event
+            return (event, observationController.isRunning)
         }
-        return ["ok": true, "record": event]
+        if result.persist && source != "ios-ui-observer" {
+            persistMobileFact(result.event) { context in
+                try SanitizedFactPayload.event(context: context, record: result.event)
+            }
+        }
+        return ["ok": true, "record": result.event]
+    }
+
+    private func persistMobileFact(
+        _ event: [String: Any],
+        factory: (MobileFactEnvelopeContext) throws -> SanitizedFactPayload
+    ) {
+        let running = captureQueue.sync { observationController.isRunning }
+        guard running, let fact = try? factory(mobileFactContext(event: event)) else { return }
+        IOSObservationFactStoreRegistry.enqueue(fact)
+    }
+
+    private func mobileFactContext(event: [String: Any]? = nil) -> MobileFactEnvelopeContext {
+        let bundleId = Bundle.main.bundleIdentifier ?? "unknown"
+        let device = UIDevice.current
+        let rawIdentity = device.identifierForVendor?.uuidString
+            ?? "\(device.systemName):\(device.model)"
+        let nowMs = Self.nowMs()
+        let occurredAtMs = (event?["timestampMs"] as? NSNumber)?.int64Value ?? nowMs
+        let actionId = event?["actionId"].map(String.init(describing:)) ?? activeActionId()
+        return .init(
+            platform: "ios",
+            packageName: nil,
+            bundleId: bundleId,
+            model: device.model,
+            deviceIdentity: SanitizedFactPayload.stableDeviceIdentity(
+                platform: "ios",
+                appIdentifier: bundleId,
+                rawIdentity: rawIdentity
+            ),
+            runtimeEpoch: runtimeEpoch,
+            actionId: actionId,
+            occurredAtMs: occurredAtMs,
+            observedAtMs: nowMs
+        )
     }
 
     private func captureEvent(source: String) -> [String: Any] {
@@ -607,6 +840,11 @@ public final class AiAppBridge {
         ]
     }
 
+    private func actionId(for payload: [String: Any]) -> String? {
+        let explicit = string(payload["actionId"], fallback: "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return explicit.isEmpty ? activeActionId() : explicit
+    }
+
     private func captureCounts() -> [String: Any] {
         captureQueue.sync {
             [
@@ -615,6 +853,109 @@ public final class AiAppBridge {
                 "state": stateEntries.count,
                 "events": eventEntries.count
             ]
+        }
+    }
+
+    private func observationStatus() -> [String: Any] {
+        let status = captureQueue.sync { observationController.status }
+        let uiEnabled = status.running && status.channels.ui
+        #if DEBUG
+        let uiRunning: Bool
+        if Thread.isMainThread {
+            uiRunning = uiObserver?.isStarted == true
+        } else {
+            uiRunning = DispatchQueue.main.sync { uiObserver?.isStarted == true }
+        }
+        #else
+        let uiRunning = false
+        #endif
+        let mode: String
+        switch status.mode {
+        case .auto: mode = "auto"
+        case .off: mode = "off"
+        case .on: mode = "on"
+        }
+        return [
+            "mode": mode,
+            "running": status.running,
+            "uiEnabled": uiEnabled,
+            "uiRunning": uiEnabled && uiRunning,
+            "bridgeStarted": status.bridgeStarted,
+            "channels": ["ui": status.channels.ui]
+        ]
+    }
+
+    private func factStoreStatus() -> [String: Any] {
+        let semaphore = DispatchSemaphore(value: 0)
+        let valueLock = NSLock()
+        var value = observationFactStoreLifecycle.snapshot()
+        observationFactStoreLifecycle.status { status in
+            valueLock.lock()
+            value = status
+            valueLock.unlock()
+            semaphore.signal()
+        }
+        _ = semaphore.wait(timeout: .now() + 0.5)
+        valueLock.lock()
+        let status = value
+        valueLock.unlock()
+        let store = status.store
+        let owner = mobileFactContext()
+        let appIdentifier = owner.packageName ?? owner.bundleId ?? "unknown"
+        return [
+            "desiredRunning": status.desiredRunning,
+            "lifecycleState": factStoreStateName(status.lifecycleState),
+            "profile": status.profile ?? NSNull(),
+            "budgetBytes": status.budgetBytes,
+            "quotaScope": "device-app-sandbox",
+            "sharedAcrossApps": false,
+            "sharedAcrossDevices": false,
+            "quotaOwner": [
+                "platform": owner.platform,
+                "deviceIdentityHash": owner.deviceIdentity,
+                "appIdentifier": appIdentifier
+            ],
+            "disabledReason": status.disabledReason ?? NSNull(),
+            "directory": status.directory ?? NSNull(),
+            "partitionQuotas": status.partitionQuotas,
+            "state": factStoreStateName(store.state),
+            "enabled": store.enabled,
+            "queuedRecords": store.queuedRecords,
+            "acceptedRecords": store.acceptedRecords,
+            "writtenRecords": store.writtenRecords,
+            "droppedRecords": store.droppedRecords,
+            "formatVersion": store.formatVersion,
+            "recoveredTail": store.recoveredTail,
+            "segmentSizeBytes": store.segmentSizeBytes,
+            "segmentCount": store.segmentCount,
+            "recordCount": store.recordCount,
+            "payloadBytes": store.payloadBytes,
+            "nextSequence": store.nextSequence,
+            "cleanupPending": store.cleanupPending,
+            "inactiveBytes": store.inactiveBytes,
+            "cleanupError": store.cleanupError ?? NSNull(),
+            "generation": factStoreGeneration,
+            "durability": [
+                "mode": "group-flush",
+                "maxIntervalMs": Int(SegmentedFactStore.groupFlushIntervalSeconds * 1_000),
+                "maxRecords": SegmentedFactStore.groupFlushRecordLimit
+            ],
+            "operation": [
+                "code": store.operation.code,
+                "systemCode": store.operation.systemCode,
+                "message": store.operation.message
+            ]
+        ]
+    }
+
+    private func factStoreStateName(_ state: SegmentedFactStoreState) -> String {
+        switch state {
+        case .closed: return "closed"
+        case .disabled: return "disabled"
+        case .opening: return "opening"
+        case .open: return "open"
+        case .closing: return "closing"
+        case .failed: return "failed"
         }
     }
 
@@ -659,21 +1000,68 @@ public final class AiAppBridge {
         ]
     }
 
-    private func clearRuntimeData() -> [String: Any] {
+    private func clearRuntimeData(body: String) -> [String: Any] {
+        let payload = Self.parseJson(body) as? [String: Any] ?? [:]
+        if let mismatch = runtimeEpochMismatch(payload) { return mismatch }
+        let actionId = string(payload["actionId"], fallback: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let factStoreBefore = observationFactStoreLifecycle.snapshot()
+        let resumeFactStore = factStoreBefore.desiredRunning
+        observationFactStoreLifecycle.stop()
+        let deadline = Date().addingTimeInterval(2)
+        while observationFactStoreLifecycle.snapshot().lifecycleState != .closed,
+              Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        let factStoreClosed = observationFactStoreLifecycle.snapshot().lifecycleState == .closed
+        var cleared = ["runtime-captures"]
+        var failures: [String] = []
         captureQueue.sync {
             logEntries.removeAll()
             networkEntries.removeAll()
             eventEntries.removeAll()
             stateEntries.removeAll()
+            actionLease = nil
+        }
+        if factStoreClosed {
+            if let directory = factStoreBefore.directory {
+                let url = URL(fileURLWithPath: directory, isDirectory: true).standardizedFileURL
+                let parentName = url.deletingLastPathComponent().lastPathComponent
+                if parentName == "segmented-fact-store" {
+                    do {
+                        if FileManager.default.fileExists(atPath: url.path) {
+                            try FileManager.default.removeItem(at: url)
+                        }
+                        cleared.append("fact-store-cache")
+                    } catch {
+                        failures.append("fact-store-cache:\(error.localizedDescription)")
+                    }
+                } else {
+                    failures.append("fact-store-cache:unsafe-directory")
+                }
+            } else {
+                cleared.append("fact-store-cache")
+            }
+            factStoreGeneration &+= 1
+            persistedFactQuery = PersistedFactQueryService(
+                cursorScope: "ios:\(runtimeEpoch):\(factStoreGeneration)"
+            )
+        } else {
+            failures.append("fact-store-close-timeout")
+        }
+        if resumeFactStore {
+            observationFactStoreLifecycle.start(MobileFactStoreProfiles.defaultConfiguration())
         }
         writePortState(ok: true, port: activePort, error: nil)
-        return [
-            "ok": true,
+        var response: [String: Any] = [
+            "ok": failures.isEmpty,
             "action": "clear-app-data",
-            "cleared": ["runtime-captures"],
-            "failures": [],
+            "cleared": cleared,
+            "failures": failures,
             "updatedAtMs": Self.nowMs()
         ]
+        if !actionId.isEmpty { response["actionId"] = actionId }
+        return response
     }
 
     private func boundedAppend(_ entries: inout [[String: Any]], _ value: [String: Any], maxSize: Int) {
@@ -938,6 +1326,10 @@ private struct HttpRequest {
     let query: [String: String]
     let body: String
 
+    var persisted: Bool {
+        query["persisted"]?.lowercased() == "true"
+    }
+
     static func parse(_ data: Data) -> HttpRequest? {
         guard let separator = data.range(of: Data("\r\n\r\n".utf8)) else {
             return nil
@@ -983,6 +1375,11 @@ private struct HttpRequest {
         }
         return result
     }
+}
+
+private struct RuntimeActionLease {
+    let actionId: String
+    let expiresAtMs: Int64
 }
 
 private struct CaptureFilter {

@@ -105,3 +105,43 @@ test('prunes expired connection keys and bounds live entries', async () => {
   await cache.getOrCreate('android:four', async () => ({ key: 'four' }));
   assert.deepEqual([...cache.entries.keys()], ['android:four']);
 });
+
+test('disposes replaced, expired, invalidated, and stale-created connections', async () => {
+  let now = 1_000;
+  const disposed = [];
+  const cache = new ConnectionCache({
+    ttlMs: 100,
+    now: () => now,
+    dispose: (value, key, reason) => disposed.push([value.generation, key, reason]),
+  });
+
+  await cache.getOrCreate('android:one', async () => ({ generation: 1 }));
+  await cache.getOrCreate('android:one', async () => ({ generation: 2 }), { force: true });
+  assert.deepEqual(disposed.shift(), [1, 'android:one', 'replaced']);
+
+  now += 101;
+  await cache.getOrCreate('android:one', async () => ({ generation: 3 }));
+  assert.deepEqual(disposed.shift(), [2, 'android:one', 'expired']);
+  cache.invalidate('android:one');
+  assert.deepEqual(disposed.shift(), [3, 'android:one', 'invalidated']);
+
+  let release;
+  const pending = cache.getOrCreate('android:late', async () => {
+    await new Promise((resolve) => { release = resolve; });
+    return { generation: 4 };
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  const fresh = await cache.getOrCreate(
+    'android:late',
+    async () => ({ generation: 5 }),
+    { force: true },
+  );
+  release();
+  assert.equal(fresh.generation, 5);
+  await pending;
+  assert.deepEqual(disposed.shift(), [4, 'android:late', 'stale-create']);
+
+  await cache.close();
+  assert.deepEqual(disposed.shift(), [5, 'android:late', 'cleared']);
+  assert.equal(cache.pendingDisposals.size, 0);
+});

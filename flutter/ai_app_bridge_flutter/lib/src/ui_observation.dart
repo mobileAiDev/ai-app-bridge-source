@@ -34,6 +34,14 @@ class AiAppBridgeUiBurstTracker {
   int get frameCount => _frameCount;
   int? get lastFrameAtMs => _lastFrameAtMs;
 
+  void reset() {
+    _frameCount = 0;
+    _startedAtMs = null;
+    _lastFrameAtMs = null;
+    _lastSampleAtMs = null;
+    _stableEmitted = true;
+  }
+
   List<AiAppBridgeUiTransition> addFrames({
     required int nowMs,
     required int count,

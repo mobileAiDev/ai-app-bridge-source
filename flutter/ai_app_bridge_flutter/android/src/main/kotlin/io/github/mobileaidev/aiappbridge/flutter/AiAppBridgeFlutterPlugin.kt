@@ -56,6 +56,7 @@ class AiAppBridgeFlutterPlugin : FlutterPlugin, ActivityAware, MethodChannel.Met
                 "recordNetwork" -> recordNetwork(call.arguments?.toString() ?: "{}")
                 "recordState" -> recordState(call.arguments?.toString() ?: "{}")
                 "recordEvent" -> recordEvent(call.arguments?.toString() ?: "{}")
+                "configureObservation" -> configureObservation(call.arguments?.toString() ?: "{}")
                 else -> {
                     result.notImplemented()
                     return
@@ -177,6 +178,24 @@ class AiAppBridgeFlutterPlugin : FlutterPlugin, ActivityAware, MethodChannel.Met
         val updateMethod = bridgeClass.getMethod("updateFlutterSnapshot", String::class.java)
         updateMethod.invoke(null, snapshotJson)
         return true
+    }
+
+    private fun configureObservation(payloadJson: String): Boolean {
+        val payload = JSONObject(payloadJson)
+        val context = activity ?: applicationContext ?: return false
+        return invokeAndroidBridge("configureObservation") { bridgeClass ->
+            bridgeClass.getMethod(
+                "configureObservation",
+                Context::class.java,
+                java.lang.Boolean.TYPE,
+                java.lang.Boolean.TYPE,
+            ).invoke(
+                null,
+                context,
+                payload.optBoolean("enabled", false),
+                payload.optBoolean("ui", true),
+            )
+        }
     }
 
     private fun recordLog(payloadJson: String): Boolean {
@@ -332,4 +351,3 @@ class AiAppBridgeFlutterPlugin : FlutterPlugin, ActivityAware, MethodChannel.Met
         private const val androidBridgeClassName = "io.github.mobileaidev.aiappbridge.android.AiAppBridge"
     }
 }
-

@@ -87,8 +87,8 @@ for current dependency coordinates.
   rejects direct `tools/call` requests that omit it, instead of letting the CLI
   fall back to the sample package default.
 - 2026-05-20 hardening: MCP target-app commands now reject calls without
-  `packageName` or explicit `port` before spawning the CLI, so compact `run`
-  and hidden legacy direct tools cannot route through the CLI sample default.
+  `packageName` or explicit `port` before provider dispatch, so canonical `run`
+  cannot route through a sample default.
 - Verification: MCP `run status` without `packageName` returned a tool error
   before ADB/HTTP. MCP `run status` with
   `packageName=com.example.android.architecture.blueprints.main` on OnePlus
@@ -892,11 +892,12 @@ for current dependency coordinates.
   move detailed schemas behind grouped execution tools or domain-specific
   manifests. Do not hide important capabilities such as `install_apk`; shrink
   the resident schema, not the advertised capability set.
-- Fix: default MCP surface now exposes only `capabilities` and `run`.
+- Fix: the canonical MCP surface exposes only `capabilities` and `run`.
   `capabilities` advertises supported targets plus `core`, `app`, `action`,
   `flutter`, `webview`, `ios`, `web`, `diagnostics`, and `advanced` domains;
-  `run` executes the selected CLI command. Legacy direct tools remain callable
-  and can be listed by launching the server with `AI_APP_BRIDGE_MCP_SURFACE=full`.
+  `run` executes the selected command through the shared operation and feedback
+  path. Command names are discovery syntax and are not separately callable MCP
+  tools.
 - Compatibility hardening: MCP `initialize` now negotiates supported protocol
   versions instead of echoing any client version, includes concise server
   instructions for tool-search clients, supports `ping`, and accepts the

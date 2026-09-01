@@ -44,6 +44,8 @@ public final class AiAppBridgeFlutterPlugin: NSObject, FlutterPlugin {
                 handled = recordState(argumentString(call.arguments))
             case "recordEvent":
                 handled = recordEvent(argumentString(call.arguments))
+            case "configureObservation":
+                handled = configureObservation(argumentString(call.arguments))
             default:
                 result(FlutterMethodNotImplemented)
                 return
@@ -90,6 +92,17 @@ public final class AiAppBridgeFlutterPlugin: NSObject, FlutterPlugin {
         lock.lock()
         defer { lock.unlock() }
         return response
+    }
+
+    private func configureObservation(_ body: String) -> Bool {
+        let payload = Self.dictionary(body)
+        let enabled = payload["enabled"] as? Bool ?? false
+        let ui = payload["ui"] as? Bool ?? true
+        AiAppBridge.shared.configureObservation(
+            mode: enabled ? .on : .off,
+            channels: .init(ui: ui)
+        )
+        return true
     }
 
     private func recordLog(_ body: String) -> Bool {

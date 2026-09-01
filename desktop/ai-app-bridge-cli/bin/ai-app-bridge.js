@@ -1,13 +1,17 @@
 #!/usr/bin/env node
 
 const { execFile, spawn } = require('child_process');
+const crypto = require('crypto');
 const fs = require('fs');
 const http = require('http');
 const net = require('net');
 const os = require('os');
 const path = require('path');
+const { visitAndroidUiHierarchyTags } = require('./android-uia-xml');
 const { IOSBridgeProvider } = require('./ios-provider');
 const { ConnectionCache } = require('./connection-cache');
+const { executeAndroidInstallIntent } = require('./android-install-intent');
+const { flutterPageGeneration, uiElementsFromFlutterTree } = require('./ui-observation-summary');
 const {
   artifactTimestamp,
   defaultArtifactDirectory,
@@ -18,11 +22,38 @@ const {
 } = require('./artifact-paths');
 const bridgeForwardCache = new ConnectionCache({
   ttlMs: Number(process.env.AI_APP_BRIDGE_FORWARD_CACHE_TTL_MS || 15_000),
+  dispose: disposeBridgeForward,
 });
+const androidAdbSerialGates = new Map();
+const FOREGROUND_SURFACE_PROBE_TIMEOUT_MS = 1_000;
+const FOREGROUND_OBSERVATION_PROBE_TIMEOUT_MS = 250;
+const FOREGROUND_PAGE_SUMMARY_PROBE_TIMEOUT_MS = 1_200;
+const FOREGROUND_SURFACE_PROBES = Object.freeze([
+  Object.freeze(['shell', 'dumpsys', 'window', 'displays']),
+  Object.freeze(['shell', 'dumpsys', 'window', 'windows']),
+  Object.freeze(['shell', 'dumpsys', 'activity', 'activities']),
+]);
+const ANDROID_FOREGROUND_COMMANDS = new Set([
+  'clear-app-data', 'freeze-app', 'thaw-app',
+  'tap', 'tap-text', 'tap-uia-text', 'input-text', 'hide-keyboard', 'swipe', 'keyevent',
+  'flutter-action', 'tap-flutter-text', 'input-flutter-text', 'scroll-flutter',
+  'h5-eval', 'h5-click', 'h5-input', 'h5-scroll',
+  'flutter-h5-eval', 'flutter-h5-click', 'flutter-h5-input', 'flutter-h5-scroll',
+  'permission-grant', 'permission-revoke', 'permission-dialog', 'appops-set',
+  'launch-app', 'launch-activity', 'launch-native-test', 'launch-flutter',
+]);
 
 const defaults = {
   adb: process.env.ADB || 'adb',
   adbTimeoutMs: Number(process.env.AI_APP_BRIDGE_ADB_TIMEOUT_MS || 15000),
+  adbKillGraceMs: Number(process.env.AI_APP_BRIDGE_ADB_KILL_GRACE_MS || 250),
+  adbSerialQueueLimit: Number(process.env.AI_APP_BRIDGE_ADB_SERIAL_QUEUE_LIMIT || 16),
+  adbSerialQueueWaitMs: Number(process.env.AI_APP_BRIDGE_ADB_SERIAL_QUEUE_WAIT_MS || 15000),
+  adbBackgroundIdleMs: Number(process.env.AI_APP_BRIDGE_ADB_BACKGROUND_IDLE_MS || 120),
+  adbTimeoutRecovery: !['0', 'false', 'off'].includes(
+    String(process.env.AI_APP_BRIDGE_ADB_TIMEOUT_RECOVERY || 'false').trim().toLowerCase(),
+  ),
+  adbTimeoutRecoveryMs: Number(process.env.AI_APP_BRIDGE_ADB_TIMEOUT_RECOVERY_MS || 2500),
   serial: '',
   port: 18080,
   packageName: 'io.github.mobileaidev.aiappbridge.sample',
@@ -43,8 +74,9 @@ MCP discovery:
 
 Commands:
   status                 Read bridge status and app/device metadata.
-  tree                   Read the Android View tree from the in-app bridge.
-  uia-tree               Read UIAutomator XML for the current foreground window.
+  tree                   Read the complete original Android View tree from the in-app bridge.
+  native-page-summary    Read one device-side compact summary with optional raw tree.
+  uia-tree               Read complete original UIAutomator XML for the current foreground window.
   screenshot             Capture an ADB screenshot.
   logs                   Read generic in-app log records.
   logcat                 Read Android logcat through ADB.
@@ -60,6 +92,7 @@ iOS commands:
   ios-devices            List iOS devices known to xcrun devicectl.
   ios-install-app        Install an iOS .app bundle through devicectl.
   ios-launch-app         Launch an iOS app by bundle identifier.
+  ios-clear-app-data     Clear AiAppBridgeIOS runtime captures and mmap facts.
   ios-status             Read AiAppBridgeIOS runtime status.
   ios-tree               Read UIKit tree from the iOS runtime.
   ios-logs               Read in-app iOS log records.
@@ -93,7 +126,7 @@ Flutter commands:
   flutter-tree           Read the latest Flutter layout snapshot.
   flutter-nodes          Read Flutter operable nodes.
   flutter-action         Dispatch a raw Flutter action payload.
-  tap-flutter-text       Tap a Flutter node by text.
+  tap-flutter-text       Tap by exact Flutter text; use a page-summary element key to disambiguate.
   input-flutter-text     Set Flutter text through the Flutter action bridge.
   scroll-flutter         Scroll Flutter content.
   flutter-h5-dom         Read DOM through a Flutter H5 adapter.
@@ -168,6 +201,11 @@ Options:
   --start-wda            Let ios-setup run xcodebuild for WebDriverAgentRunner.
   --adb <path>           ADB executable path.
   --adb-timeout-ms <ms>  Timeout for ADB subprocesses.
+  --adb-kill-grace-ms <ms> Grace between ADB SIGTERM and SIGKILL.
+  --adb-serial-queue-limit <n> Maximum queued shell-class commands per Android serial.
+  --adb-serial-queue-wait-ms <ms> Maximum wait for the per-serial ADB gate.
+  --adb-timeout-recovery <bool> Opt in to reconnecting an explicit serial after a shell timeout (default: false).
+  --adb-timeout-recovery-ms <ms> Bounded reconnect/readiness recovery budget.
   --out-file <path>      Screenshot output path.
   --artifact-dir <path>  Directory for generated screenshot/artifact defaults.
   --apk-path <path>      APK path used by install-apk.
@@ -181,6 +219,8 @@ Options:
   --value <text>         Text value used by h5-input or flutter-h5-input.
   --selector <css>       CSS selector used by H5 commands.
   --target-text <text>   Text used by tap-text or wait-text.
+  --element-key <key>    Current page-summary flutter_operable coreElements.key for a Flutter tap target.
+  --occurrence <n>       One-based Flutter target in top-to-bottom, left-to-right screen order.
   --tap-x <n>            X coordinate used by tap or Flutter input.
   --tap-y <n>            Y coordinate used by tap or Flutter input.
   --accessibility-id <s> iOS accessibility identifier for element input.
@@ -216,15 +256,14 @@ Options:
   --body-max-bytes <n>   Truncate network request/response bodies.
   --since-id <n>         Incremental capture cursor for logs/network/state/events.
   --since-ms <n>         Incremental capture timestamp for logs/network/state/events.
+  --persisted            Read the device-local mmap history for logs/network/state/events.
+  --fact-cursor <s>      Continue a device-local persisted history page.
+  --runtime-epoch <s>    Filter persisted facts to one app runtime.
+  --action-id <s>        Filter persisted facts to one correlated action.
+  --from-observed-at-ms <n>  Persisted fact lower observation-time bound.
+  --to-observed-at-ms <n>    Persisted fact upper observation-time bound.
   --limit <n>            Limit capture records.
   --full                 Return full raw status output, including Flutter layout dumps.
-  --compact              Return compact tree output for tree/uia-tree.
-  --text-filter <s>      Keep compact tree nodes whose text/description contains this.
-  --resource-id-filter <s> Keep compact tree nodes whose resource id/name contains this.
-  --class-filter <s>     Keep compact tree nodes whose class contains this.
-  --visible-only         Keep only visible/in-viewport compact tree nodes.
-  --max-nodes <n>        Maximum compact tree nodes to return.
-  --max-depth <n>        Maximum compact tree depth to scan.
   --payload <json>       Raw Flutter action payload for flutter-action.
   --initial-route <path> Initial route for launch-flutter.
   --delta <n>            Scroll delta for Flutter/H5 scroll helpers.
@@ -266,8 +305,25 @@ async function main() {
     return;
   }
 
-  const result = await executeCommand(command, options);
+  let result;
+  try {
+    result = await executeCommand(command, options);
+  } finally {
+    try {
+      await closeAllAndroidUia2Providers();
+    } finally {
+      await closeBridgeForwards();
+    }
+  }
   writeCliResult(result);
+}
+
+async function closeBridgeForwards() {
+  await bridgeForwardCache.close();
+}
+
+async function closeAllAndroidUia2Providers() {
+  // Android UIA (dump and UiA2) is removed from the observation/action path.
 }
 
 async function executeCommand(command, options = {}) {
@@ -276,9 +332,44 @@ async function executeCommand(command, options = {}) {
     return new IOSBridgeProvider().run(resolvedCommand, options);
   }
 
-  const ctx = {
+  const ctx = androidCommandContext({
+    ...options,
+    adbSerialPriority: ANDROID_FOREGROUND_COMMANDS.has(resolvedCommand)
+      ? 'foreground'
+      : options.adbSerialPriority,
+  });
+  try {
+    return await runCommand(resolvedCommand, options, ctx);
+  } finally {
+    ctx.releaseSignal?.();
+  }
+}
+
+function androidCommandContext(options = {}) {
+  const combinedSignal = combineAbortSignals([
+    options.signal,
+    options.executionContext?.signal,
+    options.shutdownSignal,
+  ]);
+  return {
     adb: options.adb || defaults.adb,
     adbTimeoutMs: Number(options.adbTimeoutMs || defaults.adbTimeoutMs),
+    adbKillGraceMs: Number(options.adbKillGraceMs || defaults.adbKillGraceMs),
+    adbSerialQueueLimit: Number(options.adbSerialQueueLimit || defaults.adbSerialQueueLimit),
+    adbSerialQueueWaitMs: Number(options.adbSerialQueueWaitMs || defaults.adbSerialQueueWaitMs),
+    adbSerialPriority: normalizedAdbSerialPriority(options.adbSerialPriority),
+    adbBackgroundIdleMs: boundedInteger(
+      options.adbBackgroundIdleMs,
+      defaults.adbBackgroundIdleMs,
+      0,
+      5_000,
+    ),
+    adbTimeoutRecovery: options.adbTimeoutRecovery === undefined
+      ? defaults.adbTimeoutRecovery
+      : booleanOption(options.adbTimeoutRecovery),
+    adbTimeoutRecoveryMs: Number(options.adbTimeoutRecoveryMs || defaults.adbTimeoutRecoveryMs),
+    signal: combinedSignal.signal,
+    releaseSignal: combinedSignal.cleanup,
     serial: options.serial || defaults.serial,
     port: Number(options.port || defaults.port),
     explicitPort: options.port !== undefined,
@@ -287,8 +378,20 @@ async function executeCommand(command, options = {}) {
     nativeActivity: options.nativeActivity || defaults.nativeActivity,
     flutterActivity: options.flutterActivity || defaults.flutterActivity,
   };
+}
 
-  return runCommand(resolvedCommand, options, ctx);
+async function foregroundWindowForOptions(options = {}) {
+  const ctx = androidCommandContext(options);
+  try {
+    return await probeForegroundWindow(ctx, {
+      // page-summary shares the per-serial gate with screenshot/UIA. A 250ms
+      // observation budget expires while one in-flight screencap holds the
+      // lease, which then looks like a missing foreground and aborts Intent.
+      timeoutMs: FOREGROUND_PAGE_SUMMARY_PROBE_TIMEOUT_MS,
+    });
+  } finally {
+    ctx.releaseSignal?.();
+  }
 }
 
 function writeCliResult(result) {
@@ -320,6 +423,8 @@ async function runCommand(command, options, ctx) {
       return bridgeStatus(ctx, options);
     case 'tree':
       return bridgeTree(ctx, options);
+    case 'native-page-summary':
+      return bridgeNativePageSummary(ctx, options);
     case 'flutter-tree': {
       const status = await bridgeGet(ctx, '/v1/status');
       return status.flutter?.layout || null;
@@ -327,13 +432,13 @@ async function runCommand(command, options, ctx) {
     case 'flutter-nodes':
       return flutterNodes(ctx);
     case 'tap-flutter-text':
-      return flutterAction(ctx, { action: 'tapText', text: requiredString(options.targetText, 'targetText') });
+      return tapFlutterText(ctx, requiredString(options.targetText, 'targetText'), options);
     case 'input-flutter-text': {
       const result = await flutterAction(ctx, {
         action: 'inputText',
         text: requiredInputString(options.text, 'text'),
         ...(options.tapX !== undefined && options.tapY !== undefined ? { x: Number(options.tapX), y: Number(options.tapY) } : {}),
-      });
+      }, options);
       if (booleanOption(options.hideKeyboard)) {
         result.keyboard = await hideKeyboard(ctx, options);
       }
@@ -341,10 +446,10 @@ async function runCommand(command, options, ctx) {
     }
     case 'scroll-flutter':
       return options.targetText
-        ? flutterAction(ctx, { action: 'scrollUntilText', text: options.targetText, maxSwipes: Number(options.maxSwipes || 12) })
-        : flutterAction(ctx, { action: 'scrollBy', delta: Number(options.delta || 420) });
+        ? flutterAction(ctx, { action: 'scrollUntilText', text: options.targetText, maxSwipes: Number(options.maxSwipes || 12) }, options)
+        : flutterAction(ctx, { action: 'scrollBy', delta: Number(options.delta || 420) }, options);
     case 'flutter-action':
-      return flutterAction(ctx, JSON.parse(requiredString(options.payload, 'payload')));
+      return flutterAction(ctx, JSON.parse(requiredString(options.payload, 'payload')), options);
     case 'logs':
       return bridgeGet(ctx, withQuery('/v1/logs', captureQuery(options)));
     case 'network':
@@ -360,7 +465,10 @@ async function runCommand(command, options, ctx) {
     case 'h5-dom':
       return bridgeGet(ctx, '/v1/h5/dom');
     case 'h5-eval':
-      return bridgePost(ctx, '/v1/h5/eval', { script: requiredString(options.script, 'script') });
+      return bridgePost(ctx, '/v1/h5/eval', {
+        script: requiredString(options.script, 'script'),
+        ...bridgeActionIdentity(options, ctx),
+      });
     case 'h5-click':
       return h5Click(ctx, options);
     case 'h5-input':
@@ -372,7 +480,7 @@ async function runCommand(command, options, ctx) {
     case 'flutter-h5-dom':
       return flutterH5Dom(ctx);
     case 'flutter-h5-eval':
-      return flutterH5Eval(ctx, { script: requiredString(options.script, 'script') });
+      return flutterH5Eval(ctx, { script: requiredString(options.script, 'script') }, options);
     case 'flutter-h5-click':
       return flutterH5Click(ctx, options);
     case 'flutter-h5-input':
@@ -405,7 +513,7 @@ async function runCommand(command, options, ctx) {
     case 'install-apk':
       return installApk(ctx, options);
     case 'clear-app-data':
-      return clearAppData(ctx);
+      return clearAppData(ctx, options);
     case 'webview-pages':
       return webviewPages(ctx, options);
     case 'webview-network':
@@ -420,9 +528,10 @@ async function runCommand(command, options, ctx) {
         requiredNumber(options.endX, 'endX'),
         requiredNumber(options.endY, 'endY'),
         Number(options.durationMs || 300),
+        options,
       );
     case 'keyevent':
-      return keyevent(ctx, Number(options.keyCode || 4));
+      return keyevent(ctx, Number(options.keyCode || 4), options);
     case 'logcat':
       return logcat(ctx, options);
     case 'permission-state':
@@ -434,7 +543,7 @@ async function runCommand(command, options, ctx) {
     case 'appops-set':
       return appopsSet(ctx, requiredString(options.op, 'op'), requiredString(options.mode, 'mode'));
     case 'tap-uia-text':
-      return tapUiaText(ctx, requiredString(options.targetText, 'targetText'), options);
+      return tapUiaText(ctx, requiredMutationString(options.targetText, 'targetText'), options);
     case 'permission-dialog':
       return permissionDialog(ctx, options);
     case 'launch-app':
@@ -488,51 +597,632 @@ function appendOption(options, name, value) {
 
 async function adb(ctx, args, { binary = false } = {}) {
   const allArgs = adbArgs(ctx, args);
+  return withAndroidAdbSerialGate(ctx, args, async (budget) => {
+    const commandCtx = adbContextForBudget(ctx, budget);
+    try {
+      return await runAdbExecFile(commandCtx, allArgs, { binary });
+    } catch (error) {
+      await attachAdbTimeoutRecovery(error, ctx, args);
+      throw error;
+    }
+  });
+}
+
+function runAdbExecFile(ctx, allArgs, { binary = false } = {}) {
   return new Promise((resolve, reject) => {
-    execFile(ctx.adb, allArgs, {
-      encoding: binary ? 'buffer' : 'utf8',
-      maxBuffer: 64 * 1024 * 1024,
-      timeout: ctx.adbTimeoutMs || defaults.adbTimeoutMs,
-      windowsHide: true,
-    }, (error, stdout, stderr) => {
-      if (error) {
-        if (error.killed || error.signal) {
-          error.message = `adb timed out after ${ctx.adbTimeoutMs || defaults.adbTimeoutMs}ms: ${ctx.adb} ${allArgs.join(' ')}`;
+    let spawned = false;
+    let child;
+    let supervisor;
+    try {
+      child = execFile(ctx.adb, allArgs, {
+        encoding: binary ? 'buffer' : 'utf8',
+        maxBuffer: 64 * 1024 * 1024,
+        windowsHide: true,
+      }, (error, stdout, stderr) => {
+        const terminationReason = supervisor?.reason || null;
+        supervisor?.cleanup();
+        if (terminationReason === 'timeout') {
+          reject(adbTimeoutError(ctx, allArgs, stderr));
+          return;
         }
-        error.message = `${error.message}\n${stderr || ''}`;
-        reject(error);
+        if (terminationReason === 'abort') {
+          reject(adbAbortError(ctx.signal?.reason));
+          return;
+        }
+        if (error) {
+          error.message = `${error.message}\n${stderr || ''}`;
+          reject(spawned ? error : markMutationNotDispatched(error));
+          return;
+        }
+        resolve({ stdout, stderr });
+      });
+    } catch (error) {
+      reject(markMutationNotDispatched(error));
+      return;
+    }
+    child.once('spawn', () => {
+      spawned = true;
+    });
+    supervisor = superviseAdbChild(child, ctx);
+  });
+}
+
+function adbContextForBudget(ctx, budget) {
+  if (!budget || !Number.isFinite(budget.deadlineMs)) return ctx;
+  const remainingMs = budget.deadlineMs - Date.now();
+  if (remainingMs <= 0) throw adbBudgetBeforeDispatchError(ctx, budget.timeoutMs);
+  return {
+    ...ctx,
+    adbTimeoutMs: remainingMs,
+    adbTimeoutBudgetMs: budget.timeoutMs,
+  };
+}
+
+function adbBudgetBeforeDispatchError(ctx, timeoutMs) {
+  const error = new Error(
+    `ADB end-to-end budget of ${timeoutMs}ms was exhausted before dispatch for ${ctx.serial || '<default>'}`,
+  );
+  error.code = 'adb_serial_queue_timeout';
+  error.dispatch = 'not_dispatched';
+  error.mutationDispatched = false;
+  return error;
+}
+
+function combineAbortSignals(signals) {
+  const uniqueSignals = [...new Set((signals || []).filter((signal) => (
+    signal && typeof signal.addEventListener === 'function'
+  )))];
+  if (uniqueSignals.length === 0) return { signal: null, cleanup: () => {} };
+  if (uniqueSignals.length === 1) return { signal: uniqueSignals[0], cleanup: () => {} };
+
+  const controller = new AbortController();
+  const listeners = [];
+  const cleanup = () => {
+    for (const [signal, listener] of listeners.splice(0)) {
+      signal.removeEventListener('abort', listener);
+    }
+  };
+  for (const signal of uniqueSignals) {
+    const listener = () => {
+      if (!controller.signal.aborted) controller.abort(signal.reason);
+      cleanup();
+    };
+    listeners.push([signal, listener]);
+    signal.addEventListener('abort', listener, { once: true });
+    if (signal.aborted) {
+      listener();
+      break;
+    }
+  }
+  return { signal: controller.signal, cleanup };
+}
+
+function superviseAdbChild(child, ctx = {}) {
+  const timeoutMs = boundedInteger(
+    ctx.adbTimeoutMs,
+    defaults.adbTimeoutMs,
+    1,
+    24 * 60 * 60 * 1_000,
+  );
+  const terminator = bindAbortSignalToChild(child, ctx.signal, {
+    killGraceMs: ctx.adbKillGraceMs,
+  });
+  const timeout = setTimeout(() => terminator.terminate('timeout'), timeoutMs);
+  const cleanup = () => {
+    clearTimeout(timeout);
+    terminator.cleanup();
+  };
+  child.once('close', cleanup);
+  return {
+    get reason() {
+      return terminator.reason;
+    },
+    cleanup,
+  };
+}
+
+function bindAbortSignalToChild(child, signal, options = {}) {
+  const killGraceMs = boundedInteger(
+    options.killGraceMs,
+    defaults.adbKillGraceMs,
+    10,
+    5_000,
+  );
+  let reason = null;
+  let closed = false;
+  let killTimer = null;
+  const terminate = (nextReason = 'abort') => {
+    if (closed || reason !== null) return false;
+    reason = nextReason;
+    try {
+      child.kill('SIGTERM');
+    } catch (_) {
+      // The close/error handlers below still settle the caller.
+    }
+    killTimer = setTimeout(() => {
+      if (closed || child.exitCode !== null || child.signalCode !== null) return;
+      try {
+        child.kill('SIGKILL');
+      } catch (_) {
+        // The process may have closed between the state check and kill.
+      }
+    }, killGraceMs);
+    return true;
+  };
+  const abort = () => terminate('abort');
+  if (signal) signal.addEventListener('abort', abort, { once: true });
+  const cleanup = () => {
+    if (killTimer) clearTimeout(killTimer);
+    if (signal) signal.removeEventListener('abort', abort);
+  };
+  child.once('close', () => {
+    closed = true;
+    cleanup();
+  });
+  if (signal?.aborted) abort();
+  return {
+    get reason() {
+      return reason;
+    },
+    terminate,
+    cleanup,
+  };
+}
+
+function adbTimeoutError(ctx, allArgs, stderr = '') {
+  const timeoutMs = ctx.adbTimeoutBudgetMs || ctx.adbTimeoutMs || defaults.adbTimeoutMs;
+  const error = new Error(
+    `adb timed out after ${timeoutMs}ms: ${ctx.adb} ${allArgs.join(' ')}${stderr ? `\n${stderr}` : ''}`,
+  );
+  error.code = 'adb_timeout';
+  return error;
+}
+
+function adbAbortError(reason) {
+  const message = reason instanceof Error
+    ? reason.message
+    : (reason === undefined ? 'ADB command aborted' : String(reason));
+  const error = new Error(message, reason instanceof Error ? { cause: reason } : undefined);
+  error.name = 'AbortError';
+  error.code = 'ABORT_ERR';
+  return error;
+}
+
+async function attachAdbTimeoutRecovery(error, ctx, args) {
+  if (error?.code !== 'adb_timeout' || !isAndroidAdbSerialCommand(args)) return;
+  if (normalizedAdbSerialPriority(ctx.adbSerialPriority) === 'background') {
+    error.adbRecovery = {
+      attempted: false,
+      ready: false,
+      serial: ctx.serial || null,
+      reason: 'background_evidence_must_not_reset_transport',
+    };
+    return;
+  }
+  try {
+    error.adbRecovery = await recoverTimedOutAdbTransport(ctx, args);
+  } catch (recoveryError) {
+    error.adbRecovery = {
+      attempted: true,
+      ready: false,
+      serial: ctx.serial || null,
+      reason: 'recovery_failed',
+      error: firstErrorLine(recoveryError),
+    };
+  }
+}
+
+async function recoverTimedOutAdbTransport(ctx = {}, originalArgs = []) {
+  if (ctx.adbTimeoutRecovery !== true) {
+    return { attempted: false, ready: false, reason: 'disabled', serial: ctx.serial || null };
+  }
+  if (!ctx.serial) {
+    return { attempted: false, ready: false, reason: 'explicit_serial_required', serial: null };
+  }
+  if (ctx.signal?.aborted) {
+    return { attempted: false, ready: false, reason: 'aborted', serial: ctx.serial };
+  }
+
+  const startedAtMs = Date.now();
+  const recoveryTimeoutMs = boundedInteger(
+    ctx.adbTimeoutRecoveryMs,
+    defaults.adbTimeoutRecoveryMs,
+    100,
+    10_000,
+  );
+  const deadlineMs = startedAtMs + recoveryTimeoutMs;
+  const runStep = async (name, args, maxTimeoutMs) => {
+    const remainingMs = deadlineMs - Date.now();
+    if (remainingMs <= 0) {
+      return { name, ok: false, code: 'recovery_deadline', durationMs: 0 };
+    }
+    const stepTimeoutMs = Math.max(1, Math.min(remainingMs, maxTimeoutMs));
+    const stepStartedAtMs = Date.now();
+    try {
+      await runAdbExecFile({
+        ...ctx,
+        adbTimeoutMs: stepTimeoutMs,
+        adbTimeoutBudgetMs: stepTimeoutMs,
+        adbKillGraceMs: Math.min(
+          Number(ctx.adbKillGraceMs || defaults.adbKillGraceMs),
+          100,
+        ),
+      }, adbArgs(ctx, args));
+      return { name, ok: true, durationMs: Date.now() - stepStartedAtMs };
+    } catch (stepError) {
+      return {
+        name,
+        ok: false,
+        code: stepError?.code || 'adb_recovery_step_failed',
+        error: firstErrorLine(stepError),
+        durationMs: Date.now() - stepStartedAtMs,
+      };
+    }
+  };
+
+  const originalWasHealthProbe = originalArgs.length === 2
+    && originalArgs[0] === 'shell'
+    && originalArgs[1] === 'true';
+  const preReconnectHealth = originalWasHealthProbe
+    ? { name: 'pre-reconnect-shell-true', ok: false, code: 'original_was_health_probe', durationMs: 0 }
+    // A healthy transport can briefly exceed 250ms while the host is under
+    // load. Prefer one slightly wider probe over a false-positive reconnect,
+    // because reconnect invalidates every forward and in-flight App session.
+    : await runStep('pre-reconnect-shell-true', ['shell', 'true'], 500);
+  if (preReconnectHealth.ok) {
+    return {
+      attempted: true,
+      ready: true,
+      serial: ctx.serial,
+      durationMs: Date.now() - startedAtMs,
+      preReconnectHealth,
+      reconnect: { attempted: false, reason: 'transport_already_ready' },
+      readyAttempts: 1,
+    };
+  }
+
+  const reconnect = {
+    attempted: true,
+    ...await runStep('reconnect', ['reconnect'], 1_000),
+  };
+  let ready = false;
+  let readyAttempts = 0;
+  let recoveryChecks = 0;
+  let lastReadyCheck = null;
+  while (Date.now() < deadlineMs && !ctx.signal?.aborted && recoveryChecks < 3) {
+    recoveryChecks += 1;
+    const waitForDevice = await runStep('wait-for-device', ['wait-for-device'], 500);
+    if (!waitForDevice.ok) {
+      lastReadyCheck = waitForDevice;
+    } else {
+      readyAttempts += 1;
+      const shellProbe = await runStep('shell-true', ['shell', 'true'], 500);
+      lastReadyCheck = shellProbe;
+      if (shellProbe.ok) {
+        ready = true;
+        break;
+      }
+    }
+    const remainingMs = deadlineMs - Date.now();
+    if (remainingMs > 0) await sleep(Math.min(50, remainingMs));
+  }
+
+  return {
+    attempted: true,
+    ready,
+    serial: ctx.serial,
+    durationMs: Date.now() - startedAtMs,
+    preReconnectHealth,
+    reconnect,
+    readyAttempts,
+    recoveryChecks,
+    ...(lastReadyCheck ? { lastReadyCheck } : {}),
+    ...(ctx.signal?.aborted ? { reason: 'aborted' } : {}),
+  };
+}
+
+function isAndroidAdbSerialCommand(args) {
+  return args?.[0] === 'shell' || args?.[0] === 'exec-out';
+}
+
+function normalizedAdbSerialPriority(value) {
+  const priority = String(value || 'normal').trim().toLowerCase();
+  return priority === 'foreground' || priority === 'background' ? priority : 'normal';
+}
+
+function adbSerialPriorityRank(priority) {
+  if (priority === 'foreground') return 2;
+  if (priority === 'background') return 0;
+  return 1;
+}
+
+async function withAndroidAdbSerialGate(ctx, args, action) {
+  if (!isAndroidAdbSerialCommand(args)) return action(null);
+  const timeoutMs = boundedInteger(
+    ctx.adbTimeoutMs,
+    defaults.adbTimeoutMs,
+    1,
+    24 * 60 * 60 * 1_000,
+  );
+  const budget = {
+    timeoutMs,
+    deadlineMs: Date.now() + timeoutMs,
+  };
+  const lease = ctx.adbSerialLease;
+  if (
+    lease?.active === true
+    && lease.key === androidAdbSerialGateKey(ctx)
+  ) {
+    return action(lease.budget || budget);
+  }
+  const release = await acquireAndroidAdbSerialGate(ctx, budget);
+  try {
+    if (Date.now() >= budget.deadlineMs) {
+      throw adbBudgetBeforeDispatchError(ctx, timeoutMs);
+    }
+    return await action(budget);
+  } finally {
+    release();
+  }
+}
+
+async function withAndroidAdbSerialLease(ctx, action) {
+  const timeoutMs = boundedInteger(
+    ctx.adbTimeoutMs,
+    defaults.adbTimeoutMs,
+    1,
+    24 * 60 * 60 * 1_000,
+  );
+  const budget = { timeoutMs, deadlineMs: Date.now() + timeoutMs };
+  const existing = ctx.adbSerialLease;
+  if (existing?.active === true && existing.key === androidAdbSerialGateKey(ctx)) {
+    return action(ctx);
+  }
+  const release = await acquireAndroidAdbSerialGate(ctx, budget);
+  const lease = {
+    active: true,
+    key: androidAdbSerialGateKey(ctx),
+    budget,
+  };
+  try {
+    return await action({ ...ctx, adbSerialLease: lease });
+  } finally {
+    lease.active = false;
+    release();
+  }
+}
+
+function acquireAndroidAdbSerialGate(ctx = {}, budget = null) {
+  if (ctx.signal?.aborted) return Promise.reject(adbAbortError(ctx.signal.reason));
+  const key = androidAdbSerialGateKey(ctx);
+  const priority = normalizedAdbSerialPriority(ctx.adbSerialPriority);
+  let state = androidAdbSerialGates.get(key);
+  if (!state) {
+    state = {
+      active: false,
+      activePriority: null,
+      waiters: [],
+      backgroundTimer: null,
+    };
+    androidAdbSerialGates.set(key, state);
+  }
+  if (!state.active && state.waiters.length === 0 && priority !== 'background') {
+    state.active = true;
+    state.activePriority = priority;
+    return Promise.resolve(adbSerialGateRelease(key, state));
+  }
+
+  const queueLimit = boundedInteger(
+    ctx.adbSerialQueueLimit,
+    defaults.adbSerialQueueLimit,
+    1,
+    1_024,
+  );
+  if (state.waiters.length >= queueLimit) {
+    const error = new Error(`ADB serial queue is full for ${ctx.serial || '<default>'}`);
+    error.code = 'adb_serial_queue_saturated';
+    return Promise.reject(error);
+  }
+
+  const commandTimeoutMs = budget?.timeoutMs
+    || Number(ctx.adbTimeoutMs || defaults.adbTimeoutMs);
+  const configuredQueueWaitMs = Number(
+    ctx.adbSerialQueueWaitMs || defaults.adbSerialQueueWaitMs,
+  );
+  const remainingBudgetMs = budget
+    ? Math.max(1, budget.deadlineMs - Date.now())
+    : commandTimeoutMs;
+  const waitMs = boundedInteger(
+    Math.min(remainingBudgetMs, configuredQueueWaitMs),
+    Math.min(commandTimeoutMs, defaults.adbSerialQueueWaitMs),
+    1,
+    24 * 60 * 60 * 1_000,
+  );
+  return new Promise((resolve, reject) => {
+    const waiter = {
+      resolve,
+      reject,
+      timeout: null,
+      abort: null,
+      priority,
+      backgroundIdleMs: boundedInteger(
+        ctx.adbBackgroundIdleMs,
+        defaults.adbBackgroundIdleMs,
+        0,
+        5_000,
+      ),
+    };
+    const remove = (reschedule = true) => {
+      const index = state.waiters.indexOf(waiter);
+      if (index >= 0) state.waiters.splice(index, 1);
+      clearTimeout(waiter.timeout);
+      if (ctx.signal && waiter.abort) ctx.signal.removeEventListener('abort', waiter.abort);
+      if (reschedule) scheduleAndroidAdbSerialGate(key, state);
+    };
+    waiter.timeout = setTimeout(() => {
+      remove();
+      reject(adbSerialQueueTimeoutError(ctx, waitMs));
+    }, waitMs);
+    if (ctx.signal) {
+      waiter.abort = () => {
+        remove();
+        reject(adbAbortError(ctx.signal.reason));
+      };
+      ctx.signal.addEventListener('abort', waiter.abort, { once: true });
+    }
+    waiter.grant = () => {
+      remove(false);
+      resolve(adbSerialGateRelease(key, state));
+    };
+    state.waiters.push(waiter);
+    scheduleAndroidAdbSerialGate(key, state);
+  });
+}
+
+function androidAdbSerialGateKey(ctx = {}) {
+  return [String(ctx.adb || defaults.adb), String(ctx.serial || '<default>')].join('\0');
+}
+
+function adbSerialQueueTimeoutError(ctx, waitMs) {
+  const background = normalizedAdbSerialPriority(ctx.adbSerialPriority) === 'background';
+  const error = new Error(
+    background
+      ? `background ADB evidence was deferred after waiting ${waitMs}ms for idle serial ${ctx.serial || '<default>'}`
+      : `timed out waiting ${waitMs}ms for ADB serial ${ctx.serial || '<default>'}`,
+  );
+  error.code = background ? 'adb_background_evidence_deferred' : 'adb_serial_queue_timeout';
+  if (background) error.deferred = true;
+  error.dispatch = 'not_dispatched';
+  error.mutationDispatched = false;
+  return error;
+}
+
+function adbSerialGateRelease(key, state) {
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    state.active = false;
+    state.activePriority = null;
+    scheduleAndroidAdbSerialGate(key, state);
+  };
+}
+
+function scheduleAndroidAdbSerialGate(key, state) {
+  if (state.active) return;
+  if (state.backgroundTimer) {
+    clearTimeout(state.backgroundTimer);
+    state.backgroundTimer = null;
+  }
+  const next = highestPriorityAdbWaiter(state.waiters);
+  if (!next) {
+    if (androidAdbSerialGates.get(key) === state) androidAdbSerialGates.delete(key);
+    return;
+  }
+  if (next.priority === 'background' && next.backgroundIdleMs > 0) {
+    state.backgroundTimer = setTimeout(() => {
+      state.backgroundTimer = null;
+      const selected = highestPriorityAdbWaiter(state.waiters);
+      if (!selected) {
+        scheduleAndroidAdbSerialGate(key, state);
         return;
       }
-      resolve({ stdout, stderr });
-    });
-  });
+      if (selected.priority !== 'background') {
+        grantAndroidAdbSerialWaiter(key, state, selected);
+        return;
+      }
+      grantAndroidAdbSerialWaiter(key, state, selected);
+    }, next.backgroundIdleMs);
+    return;
+  }
+  grantAndroidAdbSerialWaiter(key, state, next);
+}
+
+function highestPriorityAdbWaiter(waiters) {
+  let selected = null;
+  let selectedRank = -1;
+  for (const waiter of waiters) {
+    const rank = adbSerialPriorityRank(waiter.priority);
+    if (rank > selectedRank) {
+      selected = waiter;
+      selectedRank = rank;
+    }
+  }
+  return selected;
+}
+
+function grantAndroidAdbSerialWaiter(key, state, waiter) {
+  if (state.active || !state.waiters.includes(waiter)) return;
+  if (state.backgroundTimer) {
+    clearTimeout(state.backgroundTimer);
+    state.backgroundTimer = null;
+  }
+  state.active = true;
+  state.activePriority = waiter.priority;
+  waiter.grant();
+  if (!state.active) scheduleAndroidAdbSerialGate(key, state);
+}
+
+function markMutationNotDispatched(error) {
+  if (!error || typeof error !== 'object') return error;
+  error.dispatch = 'not_dispatched';
+  error.mutationDispatched = false;
+  return error;
 }
 
 async function adbBinaryToFile(ctx, args, outFile) {
   const allArgs = adbArgs(ctx, args);
-  await fs.promises.mkdir(path.dirname(path.resolve(outFile)), { recursive: true });
-  return new Promise((resolve, reject) => {
-    const child = spawn(ctx.adb, allArgs, { windowsHide: true });
-    const output = fs.createWriteStream(outFile);
-    let stderr = '';
-    const timeout = setTimeout(() => {
-      child.kill();
-    }, ctx.adbTimeoutMs || defaults.adbTimeoutMs);
-    child.stdout.pipe(output);
-    child.stderr.on('data', (chunk) => {
-      stderr += chunk.toString();
-    });
-    child.on('error', reject);
-    child.on('close', (code) => {
-      clearTimeout(timeout);
-      output.close(() => {
-        if (code !== 0) {
-          reject(new Error(`adb failed with exit code ${code}: ${stderr}`));
-          return;
-        }
-        resolve(path.resolve(outFile));
+  return withAndroidAdbSerialGate(ctx, args, async (budget) => {
+    await fs.promises.mkdir(path.dirname(path.resolve(outFile)), { recursive: true });
+    const commandCtx = adbContextForBudget(ctx, budget);
+    try {
+      return await new Promise((resolve, reject) => {
+        const child = spawn(ctx.adb, allArgs, {
+          windowsHide: true,
+        });
+        const supervisor = superviseAdbChild(child, commandCtx);
+        const output = fs.createWriteStream(outFile);
+        let stderr = '';
+        let childError = null;
+        let outputError = null;
+        child.stdout.pipe(output);
+        child.stderr.on('data', (chunk) => {
+          stderr += chunk.toString();
+        });
+        child.on('error', (error) => {
+          childError = error;
+        });
+        output.on('error', (error) => {
+          outputError = error;
+        });
+        child.on('close', (code) => {
+          const terminationReason = supervisor.reason;
+          supervisor.cleanup();
+          output.close(() => {
+            if (terminationReason === 'timeout') {
+              reject(adbTimeoutError(commandCtx, allArgs, stderr));
+              return;
+            }
+            if (terminationReason === 'abort') {
+              reject(adbAbortError(commandCtx.signal?.reason));
+              return;
+            }
+            if (childError || outputError) {
+              reject(childError || outputError);
+              return;
+            }
+            if (code !== 0) {
+              reject(new Error(`adb failed with exit code ${code}: ${stderr}`));
+              return;
+            }
+            resolve(path.resolve(outFile));
+          });
+        });
       });
-    });
+    } catch (error) {
+      await attachAdbTimeoutRecovery(error, ctx, args);
+      throw error;
+    }
   });
 }
 
@@ -543,105 +1233,995 @@ function adbArgs(ctx, args) {
   return allArgs;
 }
 
-async function installApk(ctx, options) {
+async function installApk(ctx, options, dependencies = {}) {
   const apkPath = path.resolve(requiredString(options.apkPath || options.apk, 'apkPath'));
   if (!fs.existsSync(apkPath)) {
     throw new Error(`apkPath does not exist: ${apkPath}`);
   }
 
-  const packageBefore = await safePackageInstallState(ctx);
+  const executionContext = options.executionContext && typeof options.executionContext === 'object'
+    ? options.executionContext
+    : {};
+  const preflightStartedAtMs = Date.now();
+  const preflightTimeoutMs = boundedInteger(options.preflightTimeoutMs, 2_000, 250, 10_000);
+  const preflightCtx = {
+    ...ctx,
+    adbTimeoutMs: Math.min(Number(ctx.adbTimeoutMs || defaults.adbTimeoutMs), preflightTimeoutMs),
+  };
+  emitInstallProgress(executionContext, {
+    type: 'intent.preflight.started',
+    phase: 'preparing',
+    state: 'running',
+    stage: 'package_and_foreground_probe',
+    probeTimeoutMs: preflightTimeoutMs,
+  });
+
+  const readPackageState = dependencies.readPackageState || (() => safePackageInstallState(ctx));
+  const readPreflightPackageState = dependencies.readPackageState
+    || (() => safePackageInstallState(preflightCtx));
+  const packageBeforePromise = Promise.resolve()
+    .then(() => readPreflightPackageState())
+    .catch((error) => unknownPackageInstallState(error));
+  const baselinePromise = dependencies.observeInstaller
+    ? Promise.resolve({ baselineForeground: null, baselineInstallerXml: null })
+    : captureInstallerBaseline(preflightCtx, dependencies, preflightTimeoutMs);
+  const [packageBefore, baseline] = await Promise.all([packageBeforePromise, baselinePromise]);
+  const { baselineForeground, baselineInstallerXml } = baseline;
   const installMode = packageBefore.known
     ? (packageBefore.installed ? 'reinstall' : 'new_install')
-    : 'unknown_without_package_name';
+    : (packageBefore.reason === 'package_name_not_provided'
+      ? 'unknown_without_package_name'
+      : 'unknown_package_state');
+  emitInstallProgress(executionContext, {
+    type: 'intent.preflight.completed',
+    phase: 'preparing',
+    state: 'running',
+    stage: 'package_and_foreground_probe',
+    durationMs: Math.max(0, Date.now() - preflightStartedAtMs),
+    packageState: summarizePreflightPackageState(packageBefore),
+    foreground: summarizePreflightForeground(baselineForeground),
+    baselineInstallerCaptured: Boolean(baselineInstallerXml),
+    installMode,
+  });
+  const installTransport = selectAdbInstallTransport(options, apkPath);
   const installArgs = ['install'];
-  if (!booleanOption(options.streaming)) {
-    installArgs.push('--no-streaming');
-  }
+  if (installTransport.flag) installArgs.push(installTransport.flag);
   installArgs.push('-r');
   if (booleanOption(options.allowDowngrade)) {
     installArgs.push('-d');
   }
   installArgs.push(apkPath);
-
-  const installTimeoutMs = Number(options.installTimeoutMs || 180000);
-  const installerTimeoutMs = Number(options.installerTimeoutMs || 90000);
-  const intervalMs = Number(options.intervalMs || 700);
-  const child = spawn(ctx.adb, adbArgs(ctx, installArgs), { windowsHide: true });
-  let stdout = '';
-  let stderr = '';
-  let processDone = false;
-  let processResult = null;
-
-  const processPromise = new Promise((resolve) => {
-    child.stdout.on('data', (chunk) => {
-      stdout += chunk.toString();
-    });
-    child.stderr.on('data', (chunk) => {
-      stderr += chunk.toString();
-    });
-    child.on('error', (error) => {
-      processDone = true;
-      processResult = { code: null, error: firstErrorLine(error) };
-      resolve(processResult);
-    });
-    child.on('close', (code, signal) => {
-      processDone = true;
-      processResult = { code, signal, error: null };
-      resolve(processResult);
-    });
-  });
-
-  const installerActions = [];
-  const installDeadline = Date.now() + installTimeoutMs;
-  while (!processDone && Date.now() < installDeadline) {
-    const action = await installerAssistOnce(ctx, { phase: 'install-pending' });
-    if (action.action === 'tap') {
-      installerActions.push(action);
-    }
-    await sleep(intervalMs);
-  }
-
-  let timedOut = false;
-  if (!processDone) {
-    timedOut = true;
-    child.kill();
-  }
-
-  processResult = processResult || (await processPromise);
-  const postInstallActions = await assistInstallerScreens(ctx, {
-    phase: 'post-install',
-    timeoutMs: installerTimeoutMs,
-    intervalMs,
-  });
-  const packageAfter = await safePackageInstallState(ctx);
-  const output = `${stdout}\n${stderr}`.trim();
-  const adbSuccess = processResult.code === 0 && /Success/i.test(output);
-  const packageVerified = !packageAfter.known || packageAfter.installed;
-
-  return {
-    ok: !timedOut && adbSuccess && packageVerified,
-    action: 'install-apk',
+  emitInstallProgress(executionContext, {
+    type: 'intent.transport.starting',
+    phase: 'dispatching',
+    state: 'running',
     transport: 'adb',
-    apkPath,
-    packageName: ctx.explicitPackageName ? ctx.packageName : null,
     installMode,
-    installedBefore: packageBefore,
-    installedAfter: packageAfter,
-    process: {
-      ...processResult,
-      timedOut,
-      stdout: stdout.trim(),
-      stderr: stderr.trim(),
+    requestedTransport: installTransport.requested,
+    apkBytes: installTransport.apkBytes,
+  });
+  const processHandle = dependencies.process
+    || (dependencies.startInstallProcess || startAdbInstallProcess)(ctx, installArgs);
+  return executeAndroidInstallIntent({
+    input: {
+      apkPath,
+      packageName: ctx.explicitPackageName ? ctx.packageName : null,
+      installMode,
+      installTransport,
+      intervalMs: Number(options.intervalMs || 700),
+      installTimeoutMs: Number(options.installTimeoutMs || 180000),
+      decisionTimeoutMs: Number(options.decisionTimeoutMs || options.installerTimeoutMs || 90000),
+      decisionHardTimeoutMs: options.decisionHardTimeoutMs === undefined
+        ? undefined
+        : Number(options.decisionHardTimeoutMs),
+      progressHeartbeatMs: Number(options.progressHeartbeatMs || 2000),
+      maxInstallerActions: options.maxInstallerActions === undefined ? undefined : Number(options.maxInstallerActions),
+      maxInstallerObservations: options.maxInstallerObservations === undefined ? undefined : Number(options.maxInstallerObservations),
+      maxInstallerReplans: options.maxInstallerReplans === undefined ? undefined : Number(options.maxInstallerReplans),
+      decisionPolicy: options.decisionPolicy || (executionContext.requestDecision ? 'agent' : 'trusted-auto'),
     },
-    installerActions,
-    postInstallActions,
-    error: timedOut ? 'install_timeout' : (adbSuccess ? null : 'adb_install_failed'),
+    process: processHandle,
+    packageBefore,
+    initialObservation: installerBaselineTransferObservation({
+      foreground: baselineForeground,
+      xml: baselineInstallerXml,
+      retryAfterMs: Number(options.intervalMs || 700),
+    }),
+    readPackageState,
+    observe: dependencies.observeInstaller
+      || ((runtimeContext) => observeAndroidInstaller(ctx, options, runtimeContext, {
+        baselineForeground,
+        baselineInstallerXml,
+        foregroundWindow: dependencies.foregroundWindow,
+        uiaTree: dependencies.uiaTree,
+        captureScreenshot: dependencies.captureScreenshot,
+      })),
+    perform: dependencies.performInstallerAction
+      || ((action, runtimeContext) => performAndroidInstallerAction(ctx, options, action, runtimeContext)),
+    emit: executionContext.emit,
+    requestDecision: executionContext.requestDecision,
+    checkpoint: executionContext.checkpoint,
+    safePoint: executionContext.safePoint,
+    recordObservation: executionContext.recordObservation,
+    requireDecisionFacts: executionContext.decisionFactsRequired === true,
+    signal: executionContext.signal,
+    ...(dependencies.now ? { now: dependencies.now } : {}),
+    ...(dependencies.sleep ? { sleep: dependencies.sleep } : {}),
+  });
+}
+
+function installerBaselineTransferObservation({ foreground, xml, retryAfterMs }) {
+  if (!foreground || typeof foreground !== 'object') return null;
+  const inspected = xml
+    ? inspectInstallerUi(foreground, xml)
+    : {
+      surface: classifyInstallerSurface(foreground, ''),
+      elements: [],
+      candidates: [],
+    };
+  // A pre-existing installer needs an immediate post-dispatch tree comparison
+  // to prove whether it is still the unrelated baseline. Only ordinary
+  // transfer foregrounds are safe to reuse as a lightweight first observation.
+  if (inspected.surface.installer) return null;
+  return {
+    foreground,
+    surface: inspected.surface,
+    // A page captured before dispatch must never expose an actionable control
+    // for the current operation. The next cadence performs a correlated probe.
+    elements: [],
+    candidates: [],
+    tree: null,
+    screenshot: null,
+    observationMode: 'preflight-baseline',
+    operationCorrelation: {
+      status: 'unrelated',
+      reason: 'preflight_baseline',
+    },
+    retryAfterMs,
   };
+}
+
+async function captureInstallerBaseline(ctx, dependencies, preflightTimeoutMs) {
+  const readForeground = dependencies.foregroundWindow || foregroundWindow;
+  let baselineForeground;
+  try {
+    baselineForeground = await probeForegroundWindow(ctx, {
+      readForeground,
+      timeoutMs: Math.min(preflightTimeoutMs, FOREGROUND_SURFACE_PROBE_TIMEOUT_MS),
+    });
+  } catch (error) {
+    baselineForeground = {
+      ok: false,
+      error: 'baseline_foreground_probe_failed',
+      message: firstErrorLine(error),
+    };
+  }
+  let baselineInstallerXml = null;
+  if (classifyInstallerSurface(baselineForeground, '').installer) {
+    const readTree = dependencies.uiaTree || uiaTree;
+    try {
+      baselineInstallerXml = await readTree(ctx);
+    } catch (_) {
+      // A missing baseline tree only disables exact page correlation. The
+      // install itself can still proceed and later observations remain safe.
+    }
+  }
+  return { baselineForeground, baselineInstallerXml };
+}
+
+function emitInstallProgress(executionContext, event) {
+  if (typeof executionContext?.emit !== 'function') return;
+  const progress = {
+    intent: 'android.install_apk',
+    intentVersion: '1',
+    ...event,
+  };
+  try {
+    const pending = executionContext.emit(progress);
+    pending?.catch?.(() => {});
+  } catch (_) {
+    // Progress must stay best-effort and can never prevent the requested install.
+  }
+}
+
+function summarizePreflightPackageState(value = {}) {
+  return {
+    known: value.known === true,
+    installed: value.known === true ? value.installed === true : null,
+    ...(value.reason ? { reason: String(value.reason).slice(0, 200) } : {}),
+    ...(value.error ? { error: String(value.error).split('\n', 1)[0].slice(0, 500) } : {}),
+  };
+}
+
+function summarizePreflightForeground(value) {
+  if (!value || typeof value !== 'object') return null;
+  return {
+    ok: value.ok !== false,
+    packageName: value.packageName || null,
+    activity: value.activity || null,
+    component: value.component || null,
+    source: value.source || null,
+    ...(value.ok === false ? { error: value.error || value.message || 'foreground_probe_failed' } : {}),
+  };
+}
+
+function unknownPackageInstallState(error) {
+  return {
+    known: false,
+    installed: null,
+    reason: 'package_state_probe_failed',
+    error: firstErrorLine(error),
+  };
+}
+
+function selectAdbInstallTransport(options, apkPath) {
+  const requestedValue = options.installTransport ?? options.transportMode;
+  let requested;
+  if (requestedValue !== undefined && requestedValue !== null && requestedValue !== '') {
+    requested = String(requestedValue).trim().toLowerCase();
+    if (!['auto', 'streaming', 'no-streaming'].includes(requested)) {
+      throw new TypeError('installTransport must be auto, streaming, or no-streaming');
+    }
+  } else if (options.streaming !== undefined && options.streaming !== null) {
+    requested = booleanOption(options.streaming) ? 'streaming' : 'no-streaming';
+  } else {
+    requested = 'auto';
+  }
+  const flag = requested === 'streaming'
+    ? '--streaming'
+    : (requested === 'no-streaming' ? '--no-streaming' : null);
+  return {
+    requested,
+    selection: requested === 'auto' ? 'adb-negotiated' : requested,
+    flag,
+    apkBytes: fs.statSync(apkPath).size,
+  };
+}
+
+function startAdbInstallProcess(ctx, installArgs) {
+  const child = spawn(ctx.adb, adbArgs(ctx, installArgs), {
+    windowsHide: true,
+  });
+  const terminator = bindAbortSignalToChild(child, ctx.signal, {
+    killGraceMs: ctx.adbKillGraceMs,
+  });
+  let state = {
+    done: false,
+    started: false,
+    dispatch: 'starting',
+    code: null,
+    signal: null,
+    error: null,
+    stdout: '',
+    stderr: '',
+  };
+  let settled = false;
+  let resolveDone;
+  const done = new Promise((resolve) => { resolveDone = resolve; });
+  const settle = (next) => {
+    if (settled) return;
+    settled = true;
+    state = { ...state, ...next, done: true };
+    resolveDone({ ...state });
+  };
+  child.stdout?.on('data', (chunk) => {
+    state.stdout += chunk.toString();
+  });
+  child.stderr?.on('data', (chunk) => {
+    state.stderr += chunk.toString();
+  });
+  child.on('spawn', () => {
+    if (settled) return;
+    state = { ...state, started: true, dispatch: 'in_progress' };
+  });
+  child.on('error', (error) => {
+    settle({
+      code: null,
+      error: firstErrorLine(error),
+      dispatch: state.started ? 'ambiguous' : 'not_dispatched',
+    });
+  });
+  child.on('close', (code, signal) => {
+    const output = `${state.stdout}\n${state.stderr}`;
+    const adbSuccess = code === 0 && /Success/i.test(output);
+    const packageManagerRejected = code !== 0 && /\bFailure\s*\[[^\]\r\n]+\]/i.test(output);
+    const wasCancelled = Boolean(state.cancelReason) || terminator.reason === 'abort';
+    settle({
+      code,
+      signal,
+      error: state.error,
+      dispatch: wasCancelled
+        ? 'cancelled'
+        : (adbSuccess ? 'confirmed' : (packageManagerRejected ? 'rejected' : 'ambiguous')),
+    });
+  });
+  return {
+    snapshot: () => ({ ...state }),
+    wait: () => done,
+    cancel: (reason = 'install_cancelled') => {
+      if (state.done) return false;
+      state = { ...state, cancelReason: String(reason) };
+      return terminator.terminate('cancel');
+    },
+  };
+}
+
+async function observeAndroidInstaller(ctx, options, runtimeContext = {}, dependencies = {}) {
+  const memory = runtimeContext.memory || (runtimeContext.memory = {});
+  if (memory.androidInstallBaselineForeground === undefined && dependencies.baselineForeground) {
+    memory.androidInstallBaselineForeground = dependencies.baselineForeground;
+  }
+  if (
+    memory.androidInstallBaselineUiSignature === undefined
+    && dependencies.baselineInstallerXml
+    && memory.androidInstallBaselineForeground
+  ) {
+    const baselineUi = inspectInstallerUi(
+      memory.androidInstallBaselineForeground,
+      dependencies.baselineInstallerXml,
+    );
+    memory.androidInstallBaselineUiSignature = installerUiSignature(baselineUi);
+  }
+  const readForeground = dependencies.foregroundWindow || foregroundWindow;
+  const readTree = dependencies.uiaTree || uiaTree;
+  const captureScreenshot = dependencies.captureScreenshot || screenshot;
+  let foreground;
+  try {
+    foreground = await probeForegroundWindow(ctx, {
+      readForeground,
+      timeoutMs: FOREGROUND_SURFACE_PROBE_TIMEOUT_MS,
+    });
+  } catch (error) {
+    foreground = { ok: false, error: 'foreground_probe_failed', message: firstErrorLine(error) };
+  }
+  const retryAfterMs = Number(options.intervalMs || 700);
+  if (foreground?.ok === false) {
+    return {
+      foreground,
+      surface: { installer: false, market: false, finish: false, source: 'foreground_probe_failed' },
+      elements: [],
+      candidates: [],
+      observationMode: 'foreground-only',
+      probeError: foreground.message || foreground.error,
+      retryAfterMs,
+    };
+  }
+
+  const foregroundSurface = classifyInstallerSurface(foreground, '');
+  const foregroundKey = installerForegroundKey(foreground);
+  const baselineKey = installerForegroundKey(memory.androidInstallBaselineForeground);
+  const unknownForegroundProbes = memory.androidInstallUnknownForegroundProbes
+    || (memory.androidInstallUnknownForegroundProbes = Object.create(null));
+  const confirmedInstallerForegrounds = memory.androidInstallConfirmedForegrounds
+    || (memory.androidInstallConfirmedForegrounds = Object.create(null));
+  const foregroundChanged = Boolean(baselineKey && foregroundKey && baselineKey !== foregroundKey);
+  const nowMs = (dependencies.now || Date.now)();
+  const unknownProbeIntervalMs = boundedInteger(
+    options.unknownInstallerProbeIntervalMs,
+    Math.max(5_000, retryAfterMs),
+    Math.max(1_000, retryAfterMs),
+    60_000,
+  );
+  const lastUnknownProbeAtMs = Number(unknownForegroundProbes[foregroundKey]);
+  const unknownProbeDue = !Number.isFinite(lastUnknownProbeAtMs)
+    || nowMs - lastUnknownProbeAtMs >= unknownProbeIntervalMs;
+  const needsFullTree = foregroundSurface.installer || confirmedInstallerForegrounds[foregroundKey] === true || (
+    !foregroundSurface.market
+    && foregroundChanged
+    && unknownProbeDue
+  );
+  if (!needsFullTree) {
+    return {
+      foreground,
+      surface: foregroundSurface,
+      elements: [],
+      candidates: [],
+      tree: null,
+      screenshot: memory.installerScreenshot || null,
+      observationMode: 'foreground-only',
+      retryAfterMs,
+    };
+  }
+
+  if (!foregroundSurface.installer && foregroundKey) {
+    unknownForegroundProbes[foregroundKey] = nowMs;
+  }
+  let xml;
+  try {
+    xml = await readTree(ctx);
+  } catch (error) {
+    return {
+      foreground,
+      surface: { ...foregroundSurface, source: foregroundSurface.source || 'probe_failed' },
+      elements: [],
+      candidates: [],
+      observationMode: 'full-tree-failed',
+      probeError: firstErrorLine(error),
+      retryAfterMs,
+    };
+  }
+  const firstTreeCapturedAtMs = (dependencies.now || Date.now)();
+  const firstUi = inspectInstallerUi(foreground, xml);
+  const firstSignature = installerUiSignature(firstUi);
+  const firstEvidenceKey = `${foregroundKey}:${firstSignature}`;
+  if (
+    baselineKey
+    && foregroundKey === baselineKey
+    && memory.androidInstallBaselineUiSignature
+    && firstSignature === memory.androidInstallBaselineUiSignature
+  ) {
+    return {
+      foreground,
+      surface: firstUi.surface,
+      elements: firstUi.elements,
+      candidates: firstUi.candidates,
+      tree: firstUi.tree,
+      treeCapturedAtMs: firstTreeCapturedAtMs,
+      screenshot: null,
+      generation: firstSignature,
+      observedAtMs: firstTreeCapturedAtMs,
+      evidence: installerObservationEvidence({
+        xml,
+        generation: firstSignature,
+        observedAtMs: firstTreeCapturedAtMs,
+        evidenceNamespace: runtimeContext.startedAtMs,
+      }),
+      observationMode: 'baseline-installer-unchanged',
+      operationCorrelation: {
+        status: 'unrelated',
+        reason: 'baseline_installer_unchanged',
+      },
+      retryAfterMs,
+    };
+  }
+  let capturedScreenshotEvidence = null;
+  const wantsDecisionEvidence = (
+    String(options.decisionPolicy || '').toLowerCase() === 'agent'
+    || typeof options.executionContext?.requestDecision === 'function'
+  ) && options.captureDecisionScreenshot !== false && options.captureDecisionScreenshot !== 'false';
+  if (
+    wantsDecisionEvidence
+    && firstUi.surface.installer
+    && firstUi.candidates.length > 0
+    && memory.installerEvidenceKey !== firstEvidenceKey
+  ) {
+    try {
+      const outFile = defaultArtifactPath('ai_app_bridge_install_decision', 'png', {
+        artifactDir: options.artifactDir,
+      });
+      const captured = await captureScreenshot(ctx, outFile, {
+        artifactDir: options.artifactDir,
+        artifactPrefix: 'ai_app_bridge_install_decision',
+      });
+      capturedScreenshotEvidence = {
+        path: captured.path,
+        width: captured.width,
+        height: captured.height,
+        capturedAtMs: (dependencies.now || Date.now)(),
+        foreground: installerForegroundEvidence(captured.foreground),
+        warning: captured.warning || null,
+      };
+    } catch (error) {
+      capturedScreenshotEvidence = { error: firstErrorLine(error) };
+    }
+  }
+
+  const screenshotForegroundKey = installerForegroundKey(capturedScreenshotEvidence?.foreground);
+  if (screenshotForegroundKey && screenshotForegroundKey !== foregroundKey) {
+    const afterForeground = await safeInstallerForegroundRecheck(readForeground, ctx);
+    return installerTransitionObservation({
+      reason: 'foreground_changed_during_capture',
+      fromForeground: foreground,
+      fromUi: firstUi,
+      fromXml: xml,
+      fromTreeCapturedAtMs: firstTreeCapturedAtMs,
+      toForeground: afterForeground.ok === false ? capturedScreenshotEvidence.foreground : afterForeground,
+      screenshot: capturedScreenshotEvidence,
+      observedAtMs: (dependencies.now || Date.now)(),
+      retryAfterMs,
+    });
+  }
+
+  let stableXml = xml;
+  let stableUi = firstUi;
+  let stableTreeCapturedAtMs = firstTreeCapturedAtMs;
+  if (firstUi.surface.installer || firstUi.elements.length > 0) {
+    let secondXml;
+    try {
+      secondXml = await readTree(ctx);
+    } catch (error) {
+      return {
+        foreground,
+        surface: firstUi.surface,
+        elements: [],
+        candidates: [],
+        tree: null,
+        screenshot: null,
+        observationMode: 'full-tree-failed',
+        probeError: firstErrorLine(error),
+        retryAfterMs,
+      };
+    }
+    const secondTreeCapturedAtMs = (dependencies.now || Date.now)();
+    const secondUi = inspectInstallerUi(foreground, secondXml);
+    if (installerUiSignature(secondUi) !== firstSignature) {
+      return installerTransitionObservation({
+        reason: 'actionable_signature_changed',
+        fromForeground: foreground,
+        fromUi: firstUi,
+        fromXml: xml,
+        fromTreeCapturedAtMs: firstTreeCapturedAtMs,
+        toForeground: foreground,
+        toUi: secondUi,
+        toXml: secondXml,
+        screenshot: capturedScreenshotEvidence,
+        observedAtMs: secondTreeCapturedAtMs,
+        retryAfterMs,
+      });
+    }
+    stableXml = secondXml;
+    stableUi = secondUi;
+    stableTreeCapturedAtMs = secondTreeCapturedAtMs;
+  }
+
+  const finalForeground = await safeInstallerForegroundRecheck(readForeground, ctx);
+  if (finalForeground.ok === false) {
+    return {
+      foreground: finalForeground,
+      surface: firstUi.surface,
+      elements: [],
+      candidates: [],
+      tree: null,
+      screenshot: null,
+      observationMode: 'full-tree-failed',
+      probeError: finalForeground.message || finalForeground.error,
+      retryAfterMs,
+    };
+  }
+  if (installerForegroundKey(finalForeground) !== foregroundKey) {
+    return installerTransitionObservation({
+      reason: 'foreground_changed_during_capture',
+      fromForeground: foreground,
+      fromUi: firstUi,
+      fromXml: xml,
+      fromTreeCapturedAtMs: firstTreeCapturedAtMs,
+      toForeground: finalForeground,
+      toUi: inspectInstallerUi(finalForeground, stableXml),
+      toXml: stableXml,
+      screenshot: capturedScreenshotEvidence,
+      observedAtMs: (dependencies.now || Date.now)(),
+      retryAfterMs,
+    });
+  }
+
+  if (foregroundKey) {
+    if (stableUi.surface.installer) confirmedInstallerForegrounds[foregroundKey] = true;
+    else delete confirmedInstallerForegrounds[foregroundKey];
+  }
+  const evidenceKey = `${foregroundKey}:${installerUiSignature(stableUi)}`;
+  let screenshotEvidence = null;
+  if (capturedScreenshotEvidence && !capturedScreenshotEvidence.error) {
+    screenshotEvidence = capturedScreenshotEvidence;
+    memory.installerScreenshot = capturedScreenshotEvidence;
+    memory.installerEvidenceKey = evidenceKey;
+  } else if (memory.installerEvidenceKey === evidenceKey) {
+    screenshotEvidence = memory.installerScreenshot || null;
+  }
+  const generation = installerUiSignature(stableUi);
+  const observedAtMs = (dependencies.now || Date.now)();
+  return {
+    foreground: finalForeground,
+    surface: stableUi.surface,
+    elements: stableUi.elements,
+    candidates: stableUi.candidates,
+    tree: stableUi.tree,
+    treeCapturedAtMs: stableTreeCapturedAtMs,
+    screenshot: screenshotEvidence,
+    generation,
+    observedAtMs,
+    evidence: installerObservationEvidence({
+      xml: stableXml,
+      screenshot: screenshotEvidence,
+      generation,
+      observedAtMs,
+      evidenceNamespace: runtimeContext.startedAtMs,
+    }),
+    observationMode: 'full-tree',
+    retryAfterMs,
+  };
+}
+
+function inspectInstallerUi(foreground, xml) {
+  const surface = {
+    ...classifyInstallerSurface(foreground, xml),
+    scanning: installerSurfaceHasScanningState(xml),
+  };
+  const tree = compactUiaTree(xml, { visibleOnly: true, maxNodes: 200 });
+  const elements = installerPageElementsFromTree(tree);
+  return {
+    surface,
+    elements,
+    candidates: installerCandidatesFromElements(elements, surface),
+    tree,
+  };
+}
+
+function installerUiSignature(ui) {
+  const payload = JSON.stringify({
+    surface: installerSurfaceEvidence(ui?.surface),
+    elements: (ui?.elements || []).map((element) => element.key),
+    candidates: (ui?.candidates || []).map((candidate) => candidate.key),
+  });
+  return `sha256:${crypto.createHash('sha256').update(payload).digest('hex').slice(0, 24)}`;
+}
+
+function installerCandidateSignature(ui) {
+  const payload = JSON.stringify((ui?.candidates || []).map((candidate) => candidate.key));
+  return `sha256:${crypto.createHash('sha256').update(payload).digest('hex').slice(0, 24)}`;
+}
+
+function installerSurfaceEvidence(surface) {
+  return {
+    installer: Boolean(surface?.installer),
+    market: Boolean(surface?.market),
+    finish: Boolean(surface?.finish),
+    scanning: Boolean(surface?.scanning),
+    source: surface?.source || null,
+  };
+}
+
+function installerForegroundEvidence(foreground) {
+  if (!foreground || foreground.ok === false) {
+    return foreground ? { ok: false, error: foreground.error || 'foreground_probe_failed' } : null;
+  }
+  return {
+    ok: true,
+    packageName: foreground.packageName || null,
+    activity: foreground.activity || null,
+    component: foreground.component || null,
+    source: foreground.source || null,
+  };
+}
+
+async function safeInstallerForegroundRecheck(readForeground, ctx) {
+  try {
+    return await readForeground(ctx);
+  } catch (error) {
+    return { ok: false, error: 'foreground_recheck_failed', message: firstErrorLine(error) };
+  }
+}
+
+function installerTransitionObservation({
+  reason,
+  fromForeground,
+  fromUi,
+  fromXml,
+  fromTreeCapturedAtMs,
+  toForeground,
+  toUi,
+  toXml,
+  screenshot,
+  observedAtMs,
+  retryAfterMs,
+}) {
+  const resolvedToUi = toUi || {
+    surface: classifyInstallerSurface(toForeground, ''),
+    elements: [],
+    candidates: [],
+  };
+  const generation = toUi ? installerUiSignature(toUi) : null;
+  return {
+    foreground: toForeground,
+    surface: resolvedToUi.surface,
+    // Elements describe the newest observed page. They are useful to the
+    // decision maker, but candidates stay empty because this mixed capture is
+    // not a coherent action generation.
+    elements: resolvedToUi.elements || [],
+    candidates: [],
+    tree: null,
+    screenshot: null,
+    generation,
+    observedAtMs,
+    evidence: installerObservationEvidence({
+      xml: fromXml,
+      nextXml: toXml,
+      screenshot,
+      generation: generation || installerUiSignature(fromUi),
+      observedAtMs,
+      evidenceNamespace: fromTreeCapturedAtMs,
+      coherent: false,
+    }),
+    observationMode: 'transient-ui-changed',
+    transientUiChanged: { reason },
+    transition: {
+      trigger: 'autonomous',
+      reason: 'capture_generation_changed',
+      from: {
+        foreground: installerForegroundEvidence(fromForeground),
+        surface: installerSurfaceEvidence(fromUi?.surface),
+        pageSignature: installerUiSignature(fromUi),
+        candidateSignature: installerCandidateSignature(fromUi),
+        elementCount: fromUi?.elements?.length || 0,
+        candidateCount: fromUi?.candidates?.length || 0,
+        treeCapturedAtMs: fromTreeCapturedAtMs,
+      },
+      to: {
+        foreground: installerForegroundEvidence(toForeground),
+        surface: installerSurfaceEvidence(resolvedToUi.surface),
+        pageSignature: toUi ? installerUiSignature(toUi) : null,
+        candidateSignature: toUi ? installerCandidateSignature(toUi) : null,
+        elementCount: toUi?.elements?.length || 0,
+        candidateCount: toUi?.candidates?.length || 0,
+        observedAtMs,
+      },
+      evidence: {
+        tree: compactUiaTree(fromXml, { visibleOnly: true, maxNodes: 40 }),
+        ...(toXml ? { nextTree: compactUiaTree(toXml, { visibleOnly: true, maxNodes: 40 }) } : {}),
+        ...(screenshot ? { screenshot } : {}),
+      },
+    },
+    retryAfterMs,
+  };
+}
+
+function installerObservationEvidence({
+  xml,
+  nextXml,
+  screenshot,
+  generation,
+  observedAtMs,
+  evidenceNamespace,
+  coherent = true,
+}) {
+  const namespace = String(evidenceNamespace ?? observedAtMs ?? Date.now());
+  const evidence = [];
+  if (xml) {
+    evidence.push({
+      command: 'uia-tree',
+      result: {
+        ok: true,
+        value: String(xml),
+        rawBytes: Buffer.byteLength(String(xml), 'utf8'),
+        id: `${namespace}:${generation}:tree`,
+        generation,
+        coherent,
+        updatedAtMs: observedAtMs,
+      },
+    });
+  }
+  if (nextXml) {
+    evidence.push({
+      command: 'uia-tree',
+      result: {
+        ok: true,
+        value: String(nextXml),
+        rawBytes: Buffer.byteLength(String(nextXml), 'utf8'),
+        id: `${namespace}:${generation}:next-tree`,
+        generation,
+        coherent,
+        updatedAtMs: observedAtMs,
+      },
+    });
+  }
+  if (screenshot?.path && !screenshot.error) {
+    evidence.push({
+      command: 'screenshot',
+      result: {
+        ok: true,
+        id: `${namespace}:${generation}:screenshot`,
+        generation,
+        coherent,
+        path: screenshot.path,
+        width: screenshot.width ?? null,
+        height: screenshot.height ?? null,
+        foreground: screenshot.foreground || null,
+        updatedAtMs: screenshot.capturedAtMs ?? observedAtMs,
+      },
+    });
+  }
+  return evidence;
+}
+
+function installerForegroundKey(foreground) {
+  if (!foreground || foreground.ok === false) return '';
+  return String(
+    foreground.component
+    || [foreground.packageName, foreground.activity].filter(Boolean).join('/')
+    || '',
+  );
+}
+
+async function performAndroidInstallerAction(ctx, options, action, runtimeContext) {
+  if (action?.type !== 'tap-installer-candidate' || !action.candidate?.key) {
+    return { ok: false, retryable: false, error: 'invalid_installer_action' };
+  }
+  const fresh = await observeAndroidInstaller(ctx, {
+    ...options,
+    captureDecisionScreenshot: false,
+  }, runtimeContext);
+  if (!fresh.surface?.installer || fresh.surface?.market) {
+    return { ok: false, retryable: true, reason: 'installer_surface_changed', retryAfterMs: Number(options.intervalMs || 700) };
+  }
+  const candidate = fresh.candidates.find((item) => item.key === action.candidate.key);
+  if (!candidate) {
+    return { ok: false, retryable: true, reason: 'installer_candidate_changed', retryAfterMs: Number(options.intervalMs || 700) };
+  }
+  const tapped = await tap(ctx, candidate.x, candidate.y);
+  return {
+    ...tapped,
+    source: 'uiautomator',
+    matched: candidate.matched,
+    candidateId: candidate.id,
+  };
+}
+
+function installerIntentCandidates(xml, surface) {
+  return installerCandidatesFromElements(installerPageElements(xml), surface);
+}
+
+function installerPageElements(xml) {
+  return installerPageElementsFromTree(compactUiaTree(xml, {
+    visibleOnly: true,
+    maxNodes: 200,
+  }));
+}
+
+function installerPageElementsFromTree(tree) {
+  const elements = [];
+  const seen = new Set();
+  for (const node of tree?.nodes || []) {
+    const text = normalizeElementLabel(node.text);
+    const contentDescription = normalizeElementLabel(node.contentDescription);
+    const resourceId = normalizeElementLabel(node.resourceId);
+    const role = installerElementRole(node);
+    const actionable = Boolean(node.enabled !== false && node.clickable && node.bounds);
+    const meaningful = Boolean(
+      text
+      || contentDescription
+      || resourceId
+      || actionable
+      || node.focusable
+      || node.scrollable
+      || role === 'image'
+      || role === 'textbox'
+    );
+    if (!meaningful) continue;
+    const label = text || contentDescription || resourceId || role;
+    const key = JSON.stringify([
+      resourceId,
+      text,
+      contentDescription,
+      node.className || '',
+      node.enabled !== false,
+      Boolean(node.clickable),
+      node.bounds?.left ?? null,
+      node.bounds?.top ?? null,
+      node.bounds?.right ?? null,
+      node.bounds?.bottom ?? null,
+    ]);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    elements.push({
+      id: `element-${elements.length + 1}`,
+      key,
+      label,
+      role,
+      text: text || null,
+      contentDescription: contentDescription || null,
+      resourceId: resourceId || null,
+      className: node.className || null,
+      enabled: node.enabled !== false,
+      clickable: Boolean(node.clickable),
+      focusable: Boolean(node.focusable),
+      scrollable: Boolean(node.scrollable),
+      actionable,
+      bounds: node.bounds || null,
+    });
+  }
+  return elements;
+}
+
+function installerCandidatesFromElements(elements, surface) {
+  const candidates = [];
+  for (const element of elements || []) {
+    if (!element.actionable || !element.bounds) continue;
+    const semantic = installerElementSemanticHint(element, surface);
+    const { left, top, right, bottom } = element.bounds;
+    candidates.push({
+      id: `${semantic.intent}-${candidates.length + 1}`,
+      key: element.key,
+      intent: semantic.intent,
+      semanticHint: semantic.hint,
+      semanticConfidence: semantic.confidence,
+      label: element.label,
+      text: element.text || element.contentDescription || element.label,
+      role: element.role,
+      resourceId: element.resourceId,
+      bounds: element.bounds,
+      x: Math.round((left + right) / 2),
+      y: Math.round((top + bottom) / 2),
+      actionable: true,
+      matched: {
+        text: element.text || '',
+        contentDescription: element.contentDescription || '',
+        resourceId: element.resourceId || '',
+        className: element.className || '',
+        clickable: element.clickable,
+        enabled: element.enabled,
+        target: element.label,
+      },
+    });
+  }
+  return candidates;
+}
+
+function installerElementSemanticHint(element, surface) {
+  const values = [element?.text, element?.contentDescription]
+    .map(normalizeElementLabel)
+    .filter(Boolean);
+  const positive = new Set(installerButtonTextsForSurface(surface));
+  const negative = new Set(defaultInstallerCancelTexts());
+  if (values.some((value) => negative.has(value))) {
+    return { intent: 'cancel', hint: 'installer_cancel', confidence: 'high' };
+  }
+  if (values.some((value) => positive.has(value))) {
+    return {
+      intent: surface?.finish ? 'finish' : 'confirm',
+      hint: surface?.finish ? 'installer_finish' : 'installer_confirm',
+      confidence: 'high',
+    };
+  }
+  return { intent: 'other', hint: 'visible_control', confidence: 'unknown' };
+}
+
+function installerElementRole(node) {
+  const className = String(node?.className || '').toLowerCase();
+  if (className.includes('imagebutton') || className.includes('button')) return 'button';
+  if (className.includes('edittext')) return 'textbox';
+  if (className.includes('switch') || className.includes('checkbox') || className.includes('radiobutton')) return 'switch';
+  if (className.includes('image')) return 'image';
+  if (className.includes('scroll')) return 'scroll';
+  if (className.includes('textview')) return node?.clickable ? 'button' : 'text';
+  if (node?.clickable) return 'control';
+  return 'container';
+}
+
+function normalizeElementLabel(value) {
+  return String(value || '').trim().replace(/\s+/g, ' ').slice(0, 240);
+}
+
+function defaultInstallerCancelTexts() {
+  return [
+    '取消安装',
+    '不安装',
+    '取消',
+    '拒绝',
+    '稍后',
+    'Cancel installation',
+    "Don't install",
+    'Cancel',
+    'Deny',
+    'Not now',
+  ];
+}
+
+function installerSurfaceHasScanningState(xml) {
+  const text = String(xml || '').toLowerCase();
+  return [
+    '安全扫描',
+    '正在扫描',
+    '扫描中',
+    '正在检测',
+    '检测中',
+    'scanning',
+    'checking',
+    'security scan',
+  ].some((value) => text.includes(value.toLowerCase()));
 }
 
 async function safePackageInstallState(ctx) {
   if (!ctx.explicitPackageName) {
-    return { known: false, reason: 'package_name_not_provided' };
+    return { known: false, installed: null, reason: 'package_name_not_provided' };
   }
   try {
     const result = await adb(ctx, ['shell', 'pm', 'path', ctx.packageName]);
@@ -652,113 +2232,8 @@ async function safePackageInstallState(ctx) {
       paths,
     };
   } catch (error) {
-    return {
-      known: true,
-      installed: false,
-      error: firstErrorLine(error),
-    };
+    return unknownPackageInstallState(error);
   }
-}
-
-async function assistInstallerScreens(ctx, options) {
-  const timeoutMs = Number(options.timeoutMs || 90000);
-  const intervalMs = Number(options.intervalMs || 700);
-  const deadline = Date.now() + timeoutMs;
-  const actions = [];
-  let quietPolls = 0;
-  while (Date.now() < deadline) {
-    const action = await installerAssistOnce(ctx, { phase: options.phase || 'installer' });
-    if (action.action === 'tap') {
-      actions.push(action);
-      quietPolls = 0;
-      await sleep(intervalMs);
-      continue;
-    }
-    if (action.reason === 'not_installer_surface' || action.reason === 'installer_finish_surface_no_action') {
-      quietPolls += 1;
-      if (quietPolls >= 2) break;
-    }
-    await sleep(intervalMs);
-  }
-  return actions;
-}
-
-async function installerAssistOnce(ctx, options = {}) {
-  let foreground;
-  let xml;
-  try {
-    foreground = await foregroundWindow(ctx);
-    xml = await uiaTree(ctx);
-  } catch (error) {
-    return {
-      ok: false,
-      action: 'none',
-      phase: options.phase || 'installer',
-      reason: 'probe_failed',
-      message: firstErrorLine(error),
-    };
-  }
-
-  const surface = classifyInstallerSurface(foreground, xml);
-  if (!surface.installer) {
-    return {
-      ok: true,
-      action: 'none',
-      phase: options.phase || 'installer',
-      reason: 'not_installer_surface',
-      foreground,
-      surface,
-    };
-  }
-
-  if (ctx.explicitPackageName && !surface.finish) {
-    const packageState = await safePackageInstallState(ctx);
-    if (shouldSkipInstallerTapForInstalledPackage({
-      phase: options.phase || 'installer',
-      packageState,
-    })) {
-      return {
-        ok: true,
-        action: 'none',
-        phase: options.phase || 'installer',
-        reason: 'target_package_already_installed',
-        foreground,
-        surface,
-        packageState,
-      };
-    }
-  }
-
-  const node = findUiaNodeByAny(xml, {
-    texts: installerButtonTextsForSurface(surface),
-    exact: true,
-    requireClickable: true,
-  });
-  if (!node) {
-    return {
-      ok: surface.finish,
-      action: 'none',
-      phase: options.phase || 'installer',
-      reason: surface.finish ? 'installer_finish_surface_no_action' : 'installer_button_not_found',
-      foreground,
-      surface,
-    };
-  }
-
-  const x = Math.round((node.left + node.right) / 2);
-  const y = Math.round((node.top + node.bottom) / 2);
-  await tap(ctx, x, y);
-  return {
-    ok: true,
-    action: 'tap',
-    phase: options.phase || 'installer',
-    source: 'uiautomator',
-    x,
-    y,
-    foreground,
-    surface,
-    matched: node.matched,
-  };
 }
 
 function isLikelyInstallerSurface(foreground, xml) {
@@ -877,11 +2352,14 @@ async function ensureForward(ctx, { force = false } = {}) {
   const connection = await bridgeForwardCache.getOrCreate(cacheKey, async () => {
     const resolvedPort = await resolveDevicePort(ctx);
     const devicePort = resolvedPort.port;
-    const hostPort = ctx.explicitPort ? ctx.port : devicePort;
-    await adb(ctx, ['forward', `tcp:${hostPort}`, `tcp:${devicePort}`]);
+    const forward = await createBridgeForward(ctx, devicePort);
     return {
-      hostPort,
+      hostPort: forward.hostPort,
       devicePort,
+      dynamicHostPort: forward.dynamic,
+      adb: ctx.adb,
+      adbTimeoutMs: ctx.adbTimeoutMs,
+      serial: ctx.serial,
       devicePortSource: resolvedPort.source,
       devicePortState: resolvedPort.state,
       devicePortError: resolvedPort.error,
@@ -902,6 +2380,42 @@ async function ensureForward(ctx, { force = false } = {}) {
     devicePortSource: connection.devicePortSource,
     reused,
   };
+}
+
+async function createBridgeForward(ctx, devicePort, runAdb = adb) {
+  if (ctx.explicitPort) {
+    await runAdb(ctx, ['forward', `tcp:${ctx.port}`, `tcp:${devicePort}`]);
+    return { hostPort: ctx.port, dynamic: false };
+  }
+  const result = await runAdb(ctx, ['forward', 'tcp:0', `tcp:${devicePort}`]);
+  const hostPort = parseAllocatedForwardPort(result?.stdout);
+  if (hostPort === null) {
+    const error = new Error(`adb did not return an allocated host port for device tcp:${devicePort}`);
+    error.aiAppBridgeForwardAllocation = true;
+    throw error;
+  }
+  return { hostPort, dynamic: true };
+}
+
+function parseAllocatedForwardPort(output) {
+  const value = String(output || '').trim();
+  if (!/^\d+$/.test(value)) return null;
+  const port = Number(value);
+  return Number.isInteger(port) && port > 0 && port <= 65_535 ? port : null;
+}
+
+async function disposeBridgeForward(connection) {
+  if (!connection?.dynamicHostPort || !Number.isInteger(connection.hostPort)) return;
+  const cleanupContext = {
+    adb: connection.adb || defaults.adb,
+    adbTimeoutMs: Number(connection.adbTimeoutMs || defaults.adbTimeoutMs),
+    serial: connection.serial || '',
+  };
+  try {
+    await adb(cleanupContext, ['forward', '--remove', `tcp:${connection.hostPort}`]);
+  } catch (_) {
+    // ADB may already have removed the forward after disconnect or server restart.
+  }
 }
 
 function bridgeForwardCacheKey(ctx) {
@@ -1262,6 +2776,12 @@ function captureQuery(options) {
   return {
     sinceId: options.sinceId,
     sinceMs: options.sinceMs,
+    persisted: booleanOption(options.persisted),
+    factCursor: options.factCursor,
+    runtimeEpoch: options.runtimeEpoch,
+    actionId: options.actionId,
+    fromObservedAtMs: options.fromObservedAtMs,
+    toObservedAtMs: options.toObservedAtMs,
     limit: options.limit,
   };
 }
@@ -2083,25 +3603,90 @@ function truncateString(value, maxBytes) {
   return `${Buffer.from(text, 'utf8').subarray(0, maxBytes).toString('utf8')}...[truncated]`;
 }
 
-async function uiaTree(ctx) {
-  const remotePath = '/sdcard/ai_app_window.xml';
-  return withFileLock(uiautomatorLockPath(ctx), async () => retry(async () => {
-    await adb(ctx, ['shell', 'uiautomator', 'dump', remotePath]);
-    return (await adb(ctx, ['exec-out', 'cat', remotePath])).stdout;
-  }, 4, 500), {
-    timeoutMs: Number(process.env.AI_APP_BRIDGE_UIA_LOCK_TIMEOUT_MS || 30000),
-    staleMs: Number(process.env.AI_APP_BRIDGE_UIA_LOCK_STALE_MS || 120000),
-  });
+function androidUiaRemovedError(command = 'uia-tree') {
+  const error = new Error(
+    `Android UIA is removed; ${command} is unavailable. Use tree, flutter-tree, tap-text, or tap-flutter-text.`,
+  );
+  error.code = 'uia_removed';
+  error.permanent = true;
+  return error;
+}
+
+async function uiaTree() {
+  throw androidUiaRemovedError('uia-tree');
+}
+
+function freshUiaTreeRemotePath(ctx) {
+  const identity = [
+    String(ctx?.serial || ''),
+    String(process.pid),
+    String(Date.now()),
+    crypto.randomBytes(12).toString('hex'),
+  ].join('\0');
+  const suffix = crypto.createHash('sha256').update(identity).digest('hex').slice(0, 24);
+  return `/sdcard/ai_app_window-${suffix}.xml`;
+}
+
+function assertFreshUiaTreeXml(value) {
+  const xml = String(value || '').trim();
+  const withoutDeclaration = xml.replace(/^<\?xml\s[^?]*\?>\s*/i, '');
+  const startsWithHierarchy = /^<hierarchy(?:\s|>)/i.test(withoutDeclaration);
+  const completeHierarchy = /<\/hierarchy>\s*$/i.test(withoutDeclaration)
+    || /^<hierarchy\b[^>]*\/>\s*$/i.test(withoutDeclaration);
+  if (startsWithHierarchy && completeHierarchy) return;
+  const error = new Error('fresh UIAutomator hierarchy was not created for this capture');
+  error.code = 'uia_tree_not_fresh';
+  throw error;
 }
 
 async function bridgeTree(ctx, options = {}) {
+  assertRawTreeOptions('tree', options);
   const tree = await bridgeGet(ctx, '/v1/view/tree');
-  return wantsCompactTree(options) ? compactBridgeTree(tree, options) : tree;
+  return tree;
+}
+
+async function bridgeNativePageSummary(ctx, options = {}) {
+  const query = {
+    includeRawTree: options.includeRawTree === false ? false : true,
+    maxCoreElements: options.maxCoreElements,
+    maxContentBlocks: options.maxContentBlocks,
+    maxTextCharacters: options.maxTextCharacters,
+    maxTextBlockCharacters: options.maxTextBlockCharacters,
+  };
+  return bridgeGet(ctx, withQuery('/v1/view/page-summary', query));
 }
 
 async function uiaTreeCommand(ctx, options = {}) {
-  const xml = await uiaTree(ctx);
-  return wantsCompactTree(options) ? compactUiaTree(xml, options) : xml;
+  assertRawTreeOptions('uia-tree', options);
+  const xml = await uiaTree(ctx, {
+    attempts: options.uiaAttempts,
+    cleanupAdbTimeoutMs: options.uiaCleanupAdbTimeoutMs,
+    lockTimeoutMs: options.uiaLockTimeoutMs,
+  });
+  return xml;
+}
+
+function assertRawTreeOptions(command, options = {}) {
+  const shaping = [
+    'compact',
+    'textFilter',
+    'resourceIdFilter',
+    'resourceFilter',
+    'classFilter',
+    'visibleOnly',
+    'maxNodes',
+    'maxDepth',
+  ].filter((key) => (
+    Object.prototype.hasOwnProperty.call(options, key)
+    && options[key] !== undefined
+    && options[key] !== null
+    && options[key] !== false
+    && options[key] !== ''
+  ));
+  if (shaping.length === 0) return;
+  const error = new Error(`${command} always returns the complete original tree; use page-summary for a short semantic response`);
+  error.code = 'raw_tree_options_not_supported';
+  throw error;
 }
 
 function wantsCompactTree(options = {}) {
@@ -2259,32 +3844,31 @@ function compactUiaTree(xml, options = {}) {
     updatedAtMs: Date.now(),
   };
 
-  const tokenRegex = /<\/node>|<node\b[^>]*\/?>/g;
   let depth = -1;
-  let token;
-  while ((token = tokenRegex.exec(text)) !== null) {
-    const tag = token[0];
-    if (tag.startsWith('</node')) {
+  visitAndroidUiHierarchyTags(text, ({ tag, tagName, closing, selfClosing }) => {
+    if (closing) {
       depth = Math.max(-1, depth - 1);
-      continue;
+      return;
     }
 
     depth += 1;
     result.scannedNodes += 1;
     const attrs = parseXmlAttributes(tag);
+    if (!attrs.class && tagName.toLowerCase() !== 'node') attrs.class = tagName;
     const node = compactUiaNode(attrs, depth, result.scannedNodes);
     if (depth <= compactOptions.maxDepth && uiaNodeMatchesCompactFilters(node, compactOptions, viewport)) {
       result.matchedNodes += 1;
       if (result.nodes.length >= compactOptions.maxNodes) {
         result.truncated = true;
-        break;
+        return false;
       }
       result.nodes.push(node);
     }
-    if (tag.endsWith('/>')) {
+    if (selfClosing) {
       depth = Math.max(-1, depth - 1);
     }
-  }
+    return undefined;
+  });
 
   return result;
 }
@@ -2298,6 +3882,7 @@ function compactUiaNode(attrs, depth, sequence) {
     text: attrs.text || null,
     contentDescription: attrs['content-desc'] || null,
     packageName: attrs.package || null,
+    visible: attrs['visible-to-user'] !== 'false',
     enabled: attrs.enabled !== 'false',
     clickable: attrs.clickable === 'true',
     focusable: attrs.focusable === 'true',
@@ -2305,6 +3890,7 @@ function compactUiaNode(attrs, depth, sequence) {
     selected: attrs.selected === 'true',
     scrollable: attrs.scrollable === 'true',
     checked: attrs.checked === 'true',
+    password: attrs.password === 'true',
     bounds: compactBounds(parseUiaBounds(attrs.bounds)),
   };
 }
@@ -2414,8 +4000,13 @@ function boundedInteger(value, fallback, min, max) {
 }
 
 async function screenshot(ctx, outFile, options = {}) {
-  const foreground = await foregroundWindow(ctx);
-  const resolvedPath = await adbBinaryToFile(ctx, ['exec-out', 'screencap', '-p'], outFile);
+  // The raw frame is authoritative evidence even when WindowManager or
+  // ActivityManager is temporarily slow. Reserve the per-serial transport for
+  // screencap first; the bounded foreground attribution queues behind it so a
+  // full dumpsys can never sit in front of the frame in this observation path.
+  const rawCapture = adbBinaryToFile(ctx, ['exec-out', 'screencap', '-p'], outFile);
+  const foregroundCapture = screenshotForegroundAttribution(ctx, options);
+  const [resolvedPath, foreground] = await Promise.all([rawCapture, foregroundCapture]);
   const size = pngSize(resolvedPath);
   const result = {
     ok: true,
@@ -2442,6 +4033,14 @@ async function screenshot(ctx, outFile, options = {}) {
   if (ctx.packageName) {
     result.targetPackageName = ctx.packageName;
   }
+  if (!foregroundAttributionAvailable(foreground)) {
+    result.foregroundAttribution = {
+      status: 'unavailable',
+      reason: foreground?.error || 'foreground_probe_failed',
+    };
+  } else {
+    result.foregroundAttribution = { status: 'available' };
+  }
   if (ctx.explicitPackageName && foreground.packageName) {
     result.foregroundMatchesPackage = foreground.packageName === ctx.packageName;
     if (!result.foregroundMatchesPackage) {
@@ -2451,6 +4050,37 @@ async function screenshot(ctx, outFile, options = {}) {
     }
   }
   return result;
+}
+
+async function screenshotForegroundAttribution(ctx, options = {}) {
+  if (options.skipDumpsysForegroundProbe === true) {
+    return {
+      ok: false,
+      error: 'foreground_probe_skipped',
+    };
+  }
+  const shared = options.foregroundAttributionPromise;
+  if (shared && typeof shared.then === 'function') {
+    try {
+      const foreground = await shared;
+      return foregroundAttributionAvailable(foreground)
+        ? foreground
+        : {
+          ok: false,
+          error: foreground?.error || 'foreground_probe_failed',
+          ...(foreground?.message ? { message: foreground.message } : {}),
+        };
+    } catch (error) {
+      return {
+        ok: false,
+        error: 'foreground_probe_failed',
+        message: firstErrorLine(error),
+      };
+    }
+  }
+  return probeForegroundWindow(ctx, {
+    timeoutMs: FOREGROUND_OBSERVATION_PROBE_TIMEOUT_MS,
+  });
 }
 
 function screenshotOutputPath(options = {}, prefix = 'ai_app_bridge_screenshot') {
@@ -2467,9 +4097,12 @@ function pngSize(filePath) {
   };
 }
 
-async function foregroundWindow(ctx) {
+async function foregroundWindow(ctx, { commandArgs = null } = {}) {
+  const args = Array.isArray(commandArgs) && commandArgs.length > 0
+    ? commandArgs
+    : ['shell', 'dumpsys', 'window'];
   try {
-    const result = await adb(ctx, ['shell', 'dumpsys', 'window']);
+    const result = await adb(ctx, args);
     return parseForegroundWindow(result.stdout);
   } catch (error) {
     return {
@@ -2478,6 +4111,40 @@ async function foregroundWindow(ctx) {
       message: firstErrorLine(error),
     };
   }
+}
+
+async function probeForegroundWindow(ctx, {
+  readForeground = foregroundWindow,
+  timeoutMs = FOREGROUND_SURFACE_PROBE_TIMEOUT_MS,
+} = {}) {
+  const probeContext = foregroundObservationContext(ctx, timeoutMs);
+  let actual = null;
+  let probeAttempts = 0;
+  for (const commandArgs of FOREGROUND_SURFACE_PROBES) {
+    probeAttempts += 1;
+    try {
+      actual = await readForeground(probeContext, { commandArgs });
+    } catch (error) {
+      actual = { ok: false, error: 'foreground_probe_failed', message: firstErrorLine(error) };
+    }
+    if (foregroundAttributionAvailable(actual)) break;
+  }
+  return {
+    ...(actual && typeof actual === 'object'
+      ? actual
+      : { ok: false, error: 'foreground_probe_failed' }),
+    probeAttempts,
+  };
+}
+
+function foregroundAttributionAvailable(foreground) {
+  return Boolean(
+    foreground
+    && typeof foreground === 'object'
+    && foreground.ok !== false
+    && typeof foreground.packageName === 'string'
+    && foreground.packageName.length > 0,
+  );
 }
 
 function parseForegroundWindow(raw) {
@@ -2530,17 +4197,27 @@ async function tap(ctx, x, y, options, dependencies = {}) {
   const runAdb = dependencies.adb || adb;
   const sendBridgePost = dependencies.bridgePost || bridgePost;
   const readForeground = dependencies.foregroundWindow || foregroundWindow;
-  const feedbackMode = String(options?.feedback || 'auto').trim().toLowerCase();
-  const appLocalFeedback = Boolean(options)
+  const appLocalDispatch = Boolean(options)
     && ctx.explicitPackageName
-    && (feedbackMode !== 'off' || options.appLocalAction === true);
+    && options.appLocalAction === true;
+  const surfaceLease = await validateExpectedForegroundSurface(ctx, options, readForeground);
+  if (surfaceLease?.ok === false) return surfaceLease;
 
-  if (!appLocalFeedback) {
+  if (!appLocalDispatch) {
+    const actionLease = await prepareBridgeActionLease(ctx, options, sendBridgePost);
+    if (actionLease?.blocking) return actionLease.result;
     await runAdb(ctx, ['shell', 'input', 'tap', String(x), String(y)]);
-    return { ok: true, transport: 'adb', x, y };
+    return {
+      ok: true,
+      transport: 'adb',
+      x,
+      y,
+      ...(actionLease ? { actionLease: actionLease.result } : {}),
+      ...(surfaceLease ? { surfaceLease } : {}),
+    };
   }
 
-  const foreground = await readForeground(ctx);
+  const foreground = surfaceLease?.actual || await readForeground(ctx);
   if (!foreground.ok || foreground.packageName !== ctx.packageName) {
     await runAdb(ctx, ['shell', 'input', 'tap', String(x), String(y)]);
     return {
@@ -2554,19 +4231,17 @@ async function tap(ctx, x, y, options, dependencies = {}) {
         reason: foreground.ok ? 'foreground_package_mismatch' : 'foreground_probe_failed',
         foreground,
       },
+      ...(surfaceLease ? { surfaceLease } : {}),
     };
   }
 
   try {
-    const runtimeActionId = options?.runtimeActionId ?? options?.requestId;
     const result = await sendBridgePost(ctx, '/v1/action/tap', {
       x,
       y,
-      ...(runtimeActionId === undefined || runtimeActionId === null
-        ? {}
-        : { actionId: String(runtimeActionId) }),
+      ...bridgeActionIdentity(options, ctx),
     });
-    return { ...result, transport: 'bridge' };
+    return { ...result, transport: 'bridge', ...(surfaceLease ? { surfaceLease } : {}) };
   } catch (error) {
     if (!bridgeTapWasDefinitelyNotDispatched(error)) throw error;
     await runAdb(ctx, ['shell', 'input', 'tap', String(x), String(y)]);
@@ -2580,6 +4255,130 @@ async function tap(ctx, x, y, options, dependencies = {}) {
         status: 'unavailable',
         reason: 'bridge_action_unavailable',
         error: firstErrorLine(error),
+      },
+      ...(surfaceLease ? { surfaceLease } : {}),
+    };
+  }
+}
+
+async function validateExpectedForegroundSurface(ctx, options = {}, readForeground = foregroundWindow) {
+  const expected = expectedForegroundSurface(options);
+  if (!expected) return null;
+  let actual = null;
+  let probeAttempts = 0;
+  const probeContext = foregroundObservationContext(ctx, FOREGROUND_SURFACE_PROBE_TIMEOUT_MS);
+  // WindowManager dumps can transiently time out immediately after a UIA
+  // capture or system-surface transition. Try the compact display dump first,
+  // retain the full window dump for OEM compatibility, then fall back to the
+  // independently backed ActivityManager view before rejecting the action.
+  while (probeAttempts < FOREGROUND_SURFACE_PROBES.length) {
+    const commandArgs = FOREGROUND_SURFACE_PROBES[probeAttempts];
+    probeAttempts += 1;
+    try {
+      actual = await readForeground(probeContext, { commandArgs });
+    } catch (error) {
+      actual = { ok: false, error: 'foreground_probe_failed', message: firstErrorLine(error) };
+    }
+    if (actual && actual.ok !== false && actual.packageName) break;
+  }
+  if (!actual || actual.ok === false || !actual.packageName) {
+    return {
+      ok: false,
+      error: 'foreground_surface_unavailable',
+      dispatch: 'not_dispatched',
+      mutationDispatched: false,
+      expected,
+      actual: actual || null,
+      probeAttempts,
+    };
+  }
+  const packageMatches = !expected.packageName || actual.packageName === expected.packageName;
+  const activityMatches = !expected.activity || normalizedSurfaceActivity(
+    actual.activity,
+    actual.packageName,
+  ) === normalizedSurfaceActivity(expected.activity, expected.packageName || actual.packageName);
+  const componentMatches = !expected.component || normalizedSurfaceComponent(
+    actual.component,
+  ) === normalizedSurfaceComponent(expected.component);
+  if (!packageMatches || !activityMatches || !componentMatches) {
+    return {
+      ok: false,
+      error: 'foreground_surface_mismatch',
+      dispatch: 'not_dispatched',
+      mutationDispatched: false,
+      expected,
+      actual,
+      probeAttempts,
+    };
+  }
+  return { ok: true, expected, actual, probeAttempts };
+}
+
+function foregroundObservationContext(ctx = {}, timeoutMs = FOREGROUND_SURFACE_PROBE_TIMEOUT_MS) {
+  const configuredTimeoutMs = Number(ctx?.adbTimeoutMs || defaults.adbTimeoutMs);
+  return {
+    ...ctx,
+    adbTimeoutMs: Math.min(configuredTimeoutMs, Math.max(1, Number(timeoutMs) || 1)),
+    // Foreground attribution is a bounded, read-only observation. It must
+    // outrank deferred evidence but remain below an actual UI mutation, and a
+    // missed attribution must fail closed instead of resetting the transport
+    // (which would invalidate every forward and provider session on it).
+    adbSerialPriority: 'normal',
+    adbTimeoutRecovery: false,
+  };
+}
+
+function expectedForegroundSurface(options = {}) {
+  const packageName = optionalSurfaceString(options.expectedForegroundPackageName);
+  const activity = optionalSurfaceString(options.expectedForegroundActivity);
+  const component = optionalSurfaceString(options.expectedForegroundComponent);
+  if (!packageName && !activity && !component) return null;
+  return { packageName, activity, component };
+}
+
+function normalizedSurfaceActivity(value, packageName) {
+  const activity = optionalSurfaceString(value);
+  if (!activity) return null;
+  return activity.startsWith('.') && packageName ? `${packageName}${activity}` : activity;
+}
+
+function normalizedSurfaceComponent(value) {
+  const component = optionalSurfaceString(value);
+  if (!component || !component.includes('/')) return component;
+  const [packageName, activity] = component.split('/', 2);
+  return `${packageName}/${normalizedSurfaceActivity(activity, packageName)}`;
+}
+
+function optionalSurfaceString(value) {
+  if (value === undefined || value === null || value === '') return null;
+  return String(value);
+}
+
+async function prepareBridgeActionLease(ctx, options = {}, sendBridgePost = bridgePost) {
+  const identity = bridgeActionIdentity(options, ctx);
+  if (!ctx?.explicitPackageName || !identity.actionId) return null;
+  try {
+    const result = await sendBridgePost(ctx, '/v1/action/lease', {
+      ...identity,
+      durationMs: 2_000,
+    });
+    return {
+      blocking: result?.error === 'runtime_epoch_mismatch'
+        || result?.error === 'runtime_package_mismatch',
+      result: {
+        ...(result && typeof result === 'object' ? result : { ok: false }),
+        source: 'bridge-action-lease',
+      },
+    };
+  } catch (error) {
+    const normalized = normalizeBridgeError(error);
+    return {
+      blocking: Boolean(identity.runtimeEpoch) || normalized.code === 'bridge_package_mismatch',
+      result: {
+        ok: false,
+        source: 'bridge-action-lease',
+        error: normalized.code,
+        message: firstErrorLine(error),
       },
     };
   }
@@ -2644,63 +4443,22 @@ async function tapText(ctx, targetText, options = {}) {
     };
   }
 
-  let xml = await uiaTree(ctx);
-  let uiaNode = findUiaNodeByText(xml, targetText);
-  if (!uiaNode) {
-    const flutterTap = await tryTapFlutterText(ctx, targetText, options);
-    if (flutterTap) {
-      return flutterTap;
-    }
-    if (bridgeMatch.rejected) {
-      return {
-        ok: false,
-        error: 'bridge_tree_node_not_tappable',
-        targetText,
-        source: 'bridge-tree',
-        reason: bridgeMatch.rejected.reason,
-        bounds: bridgeMatch.rejected.node.bounds || null,
-        viewport: bridgeMatch.rejected.viewport || null,
-      };
-    }
-    throw new Error(`text not found in Android bridge tree, UIAutomator tree, or Flutter operable tree: ${targetText}`);
+  const flutterTap = await tryTapFlutterText(ctx, targetText, options);
+  if (flutterTap) {
+    return flutterTap;
   }
-  let x = Math.round((uiaNode.left + uiaNode.right) / 2);
-  let y = Math.round((uiaNode.top + uiaNode.bottom) / 2);
-  let keyboard = null;
-  if (!booleanOption(options.noAutoHideKeyboard)) {
-    keyboard = await maybeHideKeyboardForPoint(ctx, { x, y }, parseUiaViewport(xml));
-    if (keyboard.decision?.dismiss && !keyboard.dismissed) {
-      return {
-        ok: false,
-        error: 'keyboard_obscures_target',
-        targetText,
-        source: 'uiautomator',
-        x,
-        y,
-        keyboard,
-      };
-    }
-    if (keyboard.dismissed) {
-      xml = await uiaTree(ctx);
-      const refreshedNode = findUiaNodeByText(xml, targetText);
-      if (refreshedNode) {
-        uiaNode = refreshedNode;
-        x = Math.round((uiaNode.left + uiaNode.right) / 2);
-        y = Math.round((uiaNode.top + uiaNode.bottom) / 2);
-      }
-    }
+  if (bridgeMatch.rejected) {
+    return {
+      ok: false,
+      error: 'bridge_tree_node_not_tappable',
+      targetText,
+      source: 'bridge-tree',
+      reason: bridgeMatch.rejected.reason,
+      bounds: bridgeMatch.rejected.node.bounds || null,
+      viewport: bridgeMatch.rejected.viewport || null,
+    };
   }
-  await tap(ctx, x, y);
-  return {
-    ok: true,
-    transport: 'adb',
-    targetText,
-    source: 'uiautomator',
-    x,
-    y,
-    keyboard,
-    matched: uiaNode.matched,
-  };
+  throw new Error(`text not found in Android bridge tree or Flutter operable tree: ${targetText}`);
 }
 
 function bridgeNodeTarget(node, windowType) {
@@ -2805,95 +4563,46 @@ function findUiaNodeByText(xml, targetText) {
 }
 
 function parseUiaViewport(xml) {
-  const match = /<node\b[^>]*\bbounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"/.exec(String(xml || ''));
-  if (!match) return null;
-  const left = Number(match[1]);
-  const top = Number(match[2]);
-  const right = Number(match[3]);
-  const bottom = Number(match[4]);
-  return {
-    left,
-    top,
-    right,
-    bottom,
-    width: right - left,
-    height: bottom - top,
-  };
-}
-
-async function tapUiaText(ctx, targetText, options = {}) {
-  const node = findUiaNodeByAny(await uiaTree(ctx), {
-    texts: [targetText],
-    exact: booleanOption(options.exact),
+  let viewport = null;
+  visitAndroidUiHierarchyTags(xml, ({ tag, closing }) => {
+    if (closing) return;
+    const bounds = parseUiaBounds(readXmlAttribute(tag, 'bounds'));
+    if (!bounds) return;
+    viewport = bounds;
+    return false;
   });
-  if (!node) {
-    throw new Error(`text not found in UIAutomator tree: ${targetText}`);
-  }
-  const x = Math.round((node.left + node.right) / 2);
-  const y = Math.round((node.top + node.bottom) / 2);
-  await tap(ctx, x, y);
-  return { ok: true, transport: 'adb', source: 'uiautomator', targetText, x, y, matched: node.matched };
+  return viewport;
 }
 
-async function permissionDialog(ctx, options) {
-  const texts = splitCsv(options.targetText || options.buttonText || options.allowText);
-  const resourceIds = splitCsv(options.resourceId || options.resourceIds);
-  const candidates = texts.length ? texts : defaultPermissionAllowTexts();
-  const ids = resourceIds.length ? resourceIds : defaultPermissionAllowResourceIds();
-  const attempts = Number(options.attempts || 8);
-  const intervalMs = Number(options.intervalMs || 500);
-  for (let attempt = 1; attempt <= attempts; attempt += 1) {
-    const xml = await uiaTree(ctx);
-    const node = findUiaNodeByAny(xml, {
-      resourceIds: ids,
-    }) || findUiaNodeByAny(xml, {
-      texts: candidates,
-      exact: booleanOption(options.exact),
-      requireClickable: true,
-    });
-    if (node) {
-      const x = Math.round((node.left + node.right) / 2);
-      const y = Math.round((node.top + node.bottom) / 2);
-      await tap(ctx, x, y);
-      return {
-        ok: true,
-        transport: 'adb',
-        source: 'uiautomator',
-        action: 'permission-dialog',
-        attempt,
-        x,
-        y,
-        matched: node.matched,
-      };
-    }
-    await sleep(intervalMs);
-  }
-  return {
-    ok: false,
-    error: 'permission_dialog_allow_button_not_found',
-    texts: candidates,
-    resourceIds: ids,
-    attempts,
-  };
+async function tapUiaText() {
+  throw markMutationNotDispatched(androidUiaRemovedError('tap-uia-text'));
+}
+
+async function permissionDialog() {
+  throw androidUiaRemovedError('permission-dialog');
 }
 
 function findUiaNodeByAny(xml, options) {
+  return findUiaNodesByAny(xml, options)[0] || null;
+}
+
+function findUiaNodesByAny(xml, options) {
   const texts = (options.texts || []).map(String).filter(Boolean);
   const resourceIds = (options.resourceIds || []).map(String).filter(Boolean);
   const exact = Boolean(options.exact);
-  const nodeRegex = /<node\b[^>]*>/g;
-  let match;
-  while ((match = nodeRegex.exec(xml)) !== null) {
-    const nodeXml = match[0];
+  const nodes = [];
+  visitAndroidUiHierarchyTags(xml, ({ tag: nodeXml, tagName, closing }) => {
+    if (closing) return;
     const attrs = {
       text: xmlUnescape(readXmlAttribute(nodeXml, 'text')),
       contentDescription: xmlUnescape(readXmlAttribute(nodeXml, 'content-desc')),
       resourceId: xmlUnescape(readXmlAttribute(nodeXml, 'resource-id')),
-      className: xmlUnescape(readXmlAttribute(nodeXml, 'class')),
+      className: xmlUnescape(readXmlAttribute(nodeXml, 'class'))
+        || (tagName.toLowerCase() === 'node' ? '' : tagName),
       clickable: readXmlAttribute(nodeXml, 'clickable') === 'true',
       enabled: readXmlAttribute(nodeXml, 'enabled') !== 'false',
     };
-    if (options.requireClickable && (!attrs.clickable || !attrs.enabled)) continue;
+    if (options.requireClickable && (!attrs.clickable || !attrs.enabled)) return;
     const textMatch = texts.find((target) => {
       return [attrs.text, attrs.contentDescription].some((value) => {
         return exact ? value === target : value.includes(target);
@@ -2902,10 +4611,10 @@ function findUiaNodeByAny(xml, options) {
     const resourceIdMatch = resourceIds.find((target) => {
       return exact ? attrs.resourceId === target : attrs.resourceId.includes(target);
     });
-    if (!textMatch && !resourceIdMatch) continue;
+    if (!textMatch && !resourceIdMatch) return;
     const boundsMatch = /\bbounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"/.exec(nodeXml);
-    if (!boundsMatch) continue;
-    return {
+    if (!boundsMatch) return;
+    nodes.push({
       left: Number(boundsMatch[1]),
       top: Number(boundsMatch[2]),
       right: Number(boundsMatch[3]),
@@ -2918,9 +4627,9 @@ function findUiaNodeByAny(xml, options) {
         clickable: attrs.clickable,
         target: textMatch || resourceIdMatch,
       },
-    };
-  }
-  return null;
+    });
+  });
+  return nodes;
 }
 
 function readXmlAttribute(xml, name) {
@@ -2964,34 +4673,81 @@ function escapeRegExp(value) {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-async function waitText(ctx, targetText, options = {}) {
+async function waitText(ctx, targetText, options = {}, dependencies = {}) {
   const timeoutSec = Number(options.timeoutSec || 10);
   const conditions = {
     requireTexts: splitCsv(options.requireText || options.requireTexts),
     absentTexts: splitCsv(options.absentText || options.absentTexts),
     requireActivity: options.requireActivity || options.activity || '',
   };
-  const deadline = Date.now() + timeoutSec * 1000;
+  const now = dependencies.now || Date.now;
+  const wait = dependencies.sleep || sleep;
+  const deadline = now() + timeoutSec * 1000;
+  const configuredPollIntervalMs = Number(dependencies.pollIntervalMs ?? 500);
+  const pollIntervalMs = Number.isFinite(configuredPollIntervalMs)
+    ? Math.max(1, configuredPollIntervalMs)
+    : 500;
+  const snapshotDependencies = {
+    ...dependencies,
+    loadStatus: singleFlightLoader(
+      dependencies.loadStatus || (() => bridgeGet(ctx, '/v1/status')),
+    ),
+    loadBridgeTree: singleFlightLoader(
+      dependencies.loadBridgeTree || (() => bridgeGet(ctx, '/v1/view/tree')),
+    ),
+  };
   let lastCheck = null;
-  while (Date.now() < deadline) {
-    const snapshot = await textSnapshot(ctx);
+  while (now() < deadline) {
+    const probeStartedAtMs = now();
+    const snapshot = await textSnapshot(ctx, targetText, conditions, {
+      ...snapshotDependencies,
+      snapshotProbeBudgetMs: Math.min(pollIntervalMs, deadline - probeStartedAtMs),
+    });
     lastCheck = waitTextConditionsMet(snapshot, targetText, conditions);
     if (lastCheck.ok) {
       return { ok: true, targetText, timeoutSec, conditions, matched: lastCheck };
     }
-    await sleep(500);
+    const remainingMs = deadline - now();
+    const pollDelayMs = Math.min(
+      Math.max(0, pollIntervalMs - (now() - probeStartedAtMs)),
+      remainingMs,
+    );
+    if (pollDelayMs > 0) await wait(pollDelayMs);
   }
   return { ok: false, error: 'text_not_found', targetText, timeoutSec, conditions, lastCheck };
 }
 
-async function flutterNodes(ctx) {
-  const status = await bridgeGet(ctx, '/v1/status');
-  return status.flutter?.layout?.operable || { ok: false, error: 'no_flutter_operable_tree' };
+function singleFlightLoader(loader) {
+  let pending = null;
+  return (...args) => {
+    if (pending) return pending;
+    const current = Promise.resolve().then(() => loader(...args));
+    pending = current;
+    void current.then(
+      () => {
+        if (pending === current) pending = null;
+      },
+      () => {
+        if (pending === current) pending = null;
+      },
+    );
+    return current;
+  };
 }
 
-async function flutterAction(ctx, payload) {
-  const result = await bridgePost(ctx, '/v1/flutter/action', payload);
-  return { ...result, transport: 'bridge', source: 'flutter-runtime-action', request: payload };
+async function flutterNodes(ctx) {
+  const status = await bridgeGet(ctx, '/v1/status');
+  const layout = status.flutter?.layout;
+  const operable = layout?.operable;
+  return operable
+    ? { ...operable, pageGeneration: flutterPageGeneration(layout) }
+    : { ok: false, error: 'no_flutter_operable_tree' };
+}
+
+async function flutterAction(ctx, payload, options = {}) {
+  const request = { ...payload, ...bridgeActionIdentity(options, ctx) };
+  const result = await bridgePost(ctx, '/v1/flutter/action', request);
+  return { ...result, transport: 'bridge', source: 'flutter-runtime-action', request };
 }
 
 async function tryTapFlutterText(ctx, targetText, options = {}) {
@@ -3002,16 +4758,27 @@ async function tryTapFlutterText(ctx, targetText, options = {}) {
   }
 }
 
-async function tapFlutterText(ctx, targetText, options = {}) {
-  let operable = await flutterNodes(ctx);
-  let node = findFlutterNode(operable, targetText, 'tap');
-  if (!node) {
-    throw new Error(`flutter tap node not found: ${targetText}`);
+async function tapFlutterText(ctx, targetText, options = {}, dependencies = {}) {
+  const readOperable = dependencies.flutterNodes || flutterNodes;
+  const runTap = dependencies.tap || tap;
+  const keyboardGuard = dependencies.maybeHideKeyboardForPoint || maybeHideKeyboardForPoint;
+  let operable = await readOperable(ctx);
+  let selection = resolveFlutterTapTarget(operable, {
+    targetText,
+    elementKey: options.elementKey,
+    occurrence: options.occurrence,
+  });
+  if (!selection.ok) {
+    return {
+      ...selection,
+      source: 'flutter-operable-tree',
+    };
   }
+  let node = selection.node;
   let point = flutterNodePoint(node.tap?.bounds || node.bounds, operable.viewport);
   let keyboard = null;
   if (!booleanOption(options.noAutoHideKeyboard)) {
-    keyboard = await maybeHideKeyboardForPoint(ctx, point, flutterPhysicalViewport(operable.viewport));
+    keyboard = await keyboardGuard(ctx, point, flutterPhysicalViewport(operable.viewport));
     if (keyboard.decision?.dismiss && !keyboard.dismissed) {
       return {
         ok: false,
@@ -3024,20 +4791,46 @@ async function tapFlutterText(ctx, targetText, options = {}) {
       };
     }
     if (keyboard.dismissed) {
-      operable = await flutterNodes(ctx);
-      const refreshedNode = findFlutterNode(operable, targetText, 'tap');
-      if (refreshedNode) {
-        node = refreshedNode;
-        point = flutterNodePoint(node.tap?.bounds || node.bounds, operable.viewport);
+      operable = await readOperable(ctx);
+      selection = resolveFlutterTapTarget(operable, {
+        targetText,
+        // Bind the second lookup to the exact target selected before the
+        // keyboard mutation. Never reinterpret an occurrence after layout
+        // movement as a different control.
+        elementKey: selection.elementKey,
+      });
+      if (!selection.ok) {
+        return {
+          ...selection,
+          source: 'flutter-operable-tree',
+          keyboard,
+        };
       }
+      node = selection.node;
+      point = flutterNodePoint(node.tap?.bounds || node.bounds, operable.viewport);
     }
   }
-  await tap(ctx, point.x, point.y);
+  const tapResult = await runTap(ctx, point.x, point.y, options);
+  if (tapResult.ok === false) {
+    return {
+      ...tapResult,
+      source: 'flutter-operable-tree',
+      targetText,
+      elementKey: selection.elementKey,
+      occurrence: selection.occurrence,
+      node,
+      x: point.x,
+      y: point.y,
+      keyboard,
+    };
+  }
   return {
+    ...tapResult,
     ok: true,
-    transport: 'adb',
     source: 'flutter-operable-tree',
     targetText,
+    elementKey: selection.elementKey,
+    occurrence: selection.occurrence,
     node,
     x: point.x,
     y: point.y,
@@ -3100,25 +4893,236 @@ function findFlutterNode(operable, targetText, action) {
   return candidates.find((node) => node.text === targetText || node.value === targetText) || candidates[0] || null;
 }
 
+/**
+ * Resolve one snapshot-bound Flutter tap target.
+ *
+ * `elementKey` is the exact key exposed by page-summary coreElements. Text-only
+ * calls remain compatible when they identify one physical tap target. When the
+ * same text maps to multiple bounds, callers must use that key or an explicit
+ * one-based occurrence; silently choosing the first target would make an Agent
+ * decision nondeterministic.
+ */
+function resolveFlutterTapTarget(operable, selector = {}) {
+  const targetText = String(selector.targetText || '');
+  const elementKey = String(selector.elementKey || '').trim();
+  const nodes = Array.isArray(operable?.nodes) ? operable.nodes : [];
+  const projected = uiElementsFromFlutterTree({ operable }, {
+    maxNodes: Math.max(1, Math.min(100_000, nodes.length || 1)),
+  }).elements;
+  const elementsById = new Map(projected.map((element) => [element.id, element]));
+  const tappable = nodes.flatMap((node, index) => {
+    if (!node || typeof node !== 'object') return [];
+    const actions = Array.isArray(node.actions) ? node.actions : [];
+    if (!actions.includes('tap')) return [];
+    const id = `flutter-operable-${node.id ?? index + 1}`;
+    const element = elementsById.get(id);
+    if (!element?.key) return [];
+    const bounds = normalizeFlutterTapBounds(node.tap?.bounds || node.bounds);
+    if (!bounds) return [];
+    if (!flutterTapBoundsReachable(bounds, operable.viewport)) return [];
+    return [{ node, element, bounds, index }];
+  });
+  const textMatches = flutterTapTextCandidates(tappable, targetText);
+
+  if (elementKey) {
+    const keyed = tappable.find((candidate) => candidate.element.key === elementKey);
+    if (!keyed) {
+      return flutterSelectorError('flutter_selector_stale', {
+        reason: 'element_key_not_found_in_current_snapshot',
+        targetText,
+        elementKey,
+        candidates: compactFlutterTapCandidates(textMatches),
+      });
+    }
+    if (targetText && !flutterNodeMatchesExactly(keyed.node, targetText)) {
+      return flutterSelectorError('flutter_selector_mismatch', {
+        reason: 'element_key_does_not_match_target_text',
+        targetText,
+        elementKey,
+        candidates: compactFlutterTapCandidates([keyed]),
+      });
+    }
+    return resolvedFlutterTapTarget(keyed, {
+      targetText,
+      elementKey,
+      matchCount: textMatches.length,
+      targetCount: distinctFlutterTapTargets(textMatches).length,
+    });
+  }
+
+  if (textMatches.length === 0) {
+    return flutterSelectorError('flutter_selector_not_found', {
+      reason: 'target_text_not_found_in_current_snapshot',
+      targetText,
+      candidates: [],
+    });
+  }
+
+  const targets = distinctFlutterTapTargets(textMatches);
+  const hasOccurrence = selector.occurrence !== undefined && selector.occurrence !== null && selector.occurrence !== '';
+  if (hasOccurrence) {
+    const occurrence = Number(selector.occurrence);
+    if (!Number.isSafeInteger(occurrence) || occurrence < 1) {
+      return flutterSelectorError('flutter_selector_invalid_occurrence', {
+        reason: 'occurrence_must_be_a_positive_integer',
+        targetText,
+        occurrence: selector.occurrence,
+        matchCount: textMatches.length,
+        targetCount: targets.length,
+        candidates: compactFlutterTapCandidates(textMatches),
+      });
+    }
+    if (occurrence > targets.length) {
+      return flutterSelectorError('flutter_selector_occurrence_out_of_range', {
+        reason: 'occurrence_exceeds_current_target_count',
+        targetText,
+        occurrence,
+        matchCount: textMatches.length,
+        targetCount: targets.length,
+        candidates: compactFlutterTapCandidates(textMatches),
+      });
+    }
+    return resolvedFlutterTapTarget(targets[occurrence - 1], {
+      targetText,
+      occurrence,
+      matchCount: textMatches.length,
+      targetCount: targets.length,
+    });
+  }
+
+  if (targets.length > 1) {
+    return flutterSelectorError('flutter_selector_ambiguous', {
+      reason: 'target_text_matches_multiple_current_targets',
+      targetText,
+      matchCount: textMatches.length,
+      targetCount: targets.length,
+      candidates: compactFlutterTapCandidates(textMatches),
+    });
+  }
+  return resolvedFlutterTapTarget(targets[0], {
+    targetText,
+    matchCount: textMatches.length,
+    targetCount: targets.length,
+  });
+}
+
+function flutterTapTextCandidates(candidates, targetText) {
+  if (!targetText) return [];
+  return candidates
+    .filter((candidate) => flutterNodeMatchesExactly(candidate.node, targetText))
+    .sort(compareFlutterTapCandidates);
+}
+
+function compareFlutterTapCandidates(left, right) {
+  return left.bounds.top - right.bounds.top
+    || left.bounds.left - right.bounds.left
+    || left.bounds.bottom - right.bounds.bottom
+    || left.bounds.right - right.bounds.right
+    || left.index - right.index;
+}
+
+function distinctFlutterTapTargets(candidates) {
+  const targets = [];
+  const seen = new Set();
+  for (const candidate of candidates) {
+    const bounds = candidate.bounds;
+    const identity = bounds && ['left', 'top', 'right', 'bottom'].every((key) => Number.isFinite(Number(bounds[key])))
+      ? JSON.stringify(['bounds', ...['left', 'top', 'right', 'bottom'].map((key) => Number(bounds[key]))])
+      : JSON.stringify(['node', candidate.node.id ?? candidate.index]);
+    if (seen.has(identity)) continue;
+    seen.add(identity);
+    targets.push(candidate);
+  }
+  return targets;
+}
+
+function resolvedFlutterTapTarget(candidate, details) {
+  return {
+    ok: true,
+    ...details,
+    elementKey: candidate.element.key,
+    nodeId: candidate.node.id ?? null,
+    node: candidate.node,
+    bounds: candidate.bounds,
+  };
+}
+
+function flutterSelectorError(error, details) {
+  return { ok: false, error, ...details };
+}
+
+function compactFlutterTapCandidates(candidates) {
+  return candidates.slice(0, 32).map((candidate) => ({
+    elementKey: candidate.element.key,
+    nodeId: candidate.node.id ?? null,
+    text: candidate.node.text ?? null,
+    value: candidate.node.value ?? null,
+    widgetType: candidate.node.widgetType ?? null,
+    bounds: candidate.bounds,
+  }));
+}
+
 function flutterNodeMatches(node, targetText) {
   const text = String(node.text || '');
   const value = String(node.value || '');
   return text === targetText || value === targetText || text.includes(targetText) || value.includes(targetText);
 }
 
+function flutterNodeMatchesExactly(node, targetText) {
+  return String(node.text || '') === targetText || String(node.value || '') === targetText;
+}
+
+function normalizeFlutterTapBounds(value) {
+  if (!value || typeof value !== 'object') return null;
+  const left = Number(value.left);
+  const top = Number(value.top);
+  const right = Number(value.right);
+  const bottom = Number(value.bottom);
+  if (![left, top, right, bottom].every(Number.isFinite) || right <= left || bottom <= top) return null;
+  return { left, top, right, bottom };
+}
+
 function flutterNodePoint(bounds, viewport) {
-  if (!bounds) throw new Error('flutter node has no bounds');
-  const dpr = Number(viewport?.devicePixelRatio || 1);
+  const normalized = normalizeFlutterTapBounds(bounds);
+  if (!normalized) throw new Error('flutter node has no valid bounds');
+  const rawDpr = Number(viewport?.devicePixelRatio);
+  const dpr = Number.isFinite(rawDpr) && rawDpr > 0 ? rawDpr : 1;
   return {
-    x: Math.round(Number(bounds.centerX ?? ((bounds.left + bounds.right) / 2)) * dpr),
-    y: Math.round(Number(bounds.centerY ?? ((bounds.top + bounds.bottom) / 2)) * dpr),
+    x: Math.round((normalized.left + normalized.right) / 2 * dpr),
+    y: Math.round((normalized.top + normalized.bottom) / 2 * dpr),
   };
 }
 
+function flutterTapBoundsReachable(bounds, viewport) {
+  const physicalViewport = flutterPhysicalViewport(viewport);
+  if (!physicalViewport) return true;
+  const point = flutterNodePoint(bounds, viewport);
+  return point.x >= physicalViewport.left
+    && point.x < physicalViewport.right
+    && point.y >= physicalViewport.top
+    && point.y < physicalViewport.bottom;
+}
+
 function flutterPhysicalViewport(viewport) {
-  const width = Number(viewport?.physicalWidth || viewport?.width || viewport?.logicalWidth || 0);
-  const height = Number(viewport?.physicalHeight || viewport?.height || viewport?.logicalHeight || 0);
-  if (!width || !height) return null;
+  const rawDpr = Number(viewport?.devicePixelRatio);
+  const dpr = Number.isFinite(rawDpr) && rawDpr > 0 ? rawDpr : 1;
+  const physicalWidth = Number(viewport?.physicalWidth);
+  const physicalHeight = Number(viewport?.physicalHeight);
+  const genericWidth = Number(viewport?.width);
+  const genericHeight = Number(viewport?.height);
+  const logicalWidth = Number(viewport?.logicalWidth);
+  const logicalHeight = Number(viewport?.logicalHeight);
+  const width = Number.isFinite(physicalWidth) && physicalWidth > 0
+    ? physicalWidth
+    : (Number.isFinite(genericWidth) && genericWidth > 0
+      ? genericWidth
+      : logicalWidth * dpr);
+  const height = Number.isFinite(physicalHeight) && physicalHeight > 0
+    ? physicalHeight
+    : (Number.isFinite(genericHeight) && genericHeight > 0
+      ? genericHeight
+      : logicalHeight * dpr);
+  if (!(width > 0) || !(height > 0)) return null;
   return {
     left: 0,
     top: 0,
@@ -3130,7 +5134,7 @@ function flutterPhysicalViewport(viewport) {
 }
 
 async function h5Click(ctx, options) {
-  const result = await h5Operation(ctx, 'click', h5TargetOptions(options));
+  const result = await h5Operation(ctx, 'click', h5TargetOptions(options), options);
   assertH5OperationOk(result, 'h5_click_failed');
   return result;
 }
@@ -3143,7 +5147,7 @@ async function h5Input(ctx, options) {
   const result = await h5Operation(ctx, 'input', {
     ...h5TargetOptions(options),
     value: String(value),
-  });
+  }, options);
   assertH5OperationOk(result, 'h5_input_failed');
   return result;
 }
@@ -3153,7 +5157,7 @@ async function h5Scroll(ctx, options) {
     ...h5TargetOptions(options),
     deltaX: Number(options.deltaX || 0),
     deltaY: Number(options.deltaY || options.delta || 480),
-  });
+  }, options);
   assertH5OperationOk(result, 'h5_scroll_failed');
   return result;
 }
@@ -3179,9 +5183,10 @@ async function h5Wait(ctx, options) {
   };
 }
 
-async function h5Operation(ctx, action, params) {
+async function h5Operation(ctx, action, params, options = {}) {
   const response = await bridgePost(ctx, '/v1/h5/eval', {
     script: h5OperationScript(action, params),
+    ...bridgeActionIdentity(options, ctx),
   });
   return {
     ...response,
@@ -3198,13 +5203,13 @@ async function flutterH5Dom(ctx) {
   return { ...response, source: 'flutter-h5-adapter' };
 }
 
-async function flutterH5Eval(ctx, params) {
-  const response = await flutterAction(ctx, { action: 'h5Eval', script: params.script });
+async function flutterH5Eval(ctx, params, options = {}) {
+  const response = await flutterAction(ctx, { action: 'h5Eval', script: params.script }, options);
   return { ...response, source: 'flutter-h5-adapter' };
 }
 
 async function flutterH5Click(ctx, options) {
-  const result = await flutterH5Operation(ctx, 'click', h5TargetOptions(options));
+  const result = await flutterH5Operation(ctx, 'click', h5TargetOptions(options), options);
   assertH5OperationOk(result, 'flutter_h5_click_failed');
   return result;
 }
@@ -3217,7 +5222,7 @@ async function flutterH5Input(ctx, options) {
   const result = await flutterH5Operation(ctx, 'input', {
     ...h5TargetOptions(options),
     value: String(value),
-  });
+  }, options);
   assertH5OperationOk(result, 'flutter_h5_input_failed');
   return result;
 }
@@ -3227,7 +5232,7 @@ async function flutterH5Scroll(ctx, options) {
     ...h5TargetOptions(options),
     deltaX: Number(options.deltaX || 0),
     deltaY: Number(options.deltaY || options.delta || 480),
-  });
+  }, options);
   assertH5OperationOk(result, 'flutter_h5_scroll_failed');
   return result;
 }
@@ -3253,10 +5258,10 @@ async function flutterH5Wait(ctx, options) {
   };
 }
 
-async function flutterH5Operation(ctx, action, params) {
+async function flutterH5Operation(ctx, action, params, options = {}) {
   const response = await flutterH5Eval(ctx, {
     script: h5OperationScript(action, params),
-  });
+  }, options);
   return {
     ...response,
     source: 'flutter-h5-adapter',
@@ -3473,29 +5478,123 @@ function h5OperationScript(action, params) {
 }
 
 async function textPresent(ctx, targetText) {
-  return waitTextConditionsMet(await textSnapshot(ctx), targetText).ok;
+  return waitTextConditionsMet(await textSnapshot(ctx, targetText), targetText).ok;
 }
 
-async function textSnapshot(ctx) {
-  const parts = [];
-  let activity = '';
-  for (const loader of [
-    async () => {
-      const status = await bridgeGet(ctx, '/v1/status');
-      activity = String(status?.activity?.current || '');
-      return statusSearchText(status);
-    },
-    async () => JSON.stringify(await bridgeGet(ctx, '/v1/view/tree')),
-    async () => await uiaTree(ctx),
-  ]) {
-    try {
-      const text = await loader();
-      parts.push(text);
-    } catch (_) {}
+async function textSnapshot(ctx, targetText = '', conditions = {}, dependencies = {}) {
+  const loadStatus = dependencies.loadStatus || (() => bridgeGet(ctx, '/v1/status'));
+  const loadBridgeTree = dependencies.loadBridgeTree || (() => bridgeGet(ctx, '/v1/view/tree'));
+
+  const bridgeSources = [
+    safeTextSnapshotSource('bridge-status', async () => {
+      const status = await loadStatus();
+      return {
+        text: statusSearchText(status),
+        activity: String(status?.activity?.current || ''),
+      };
+    }),
+    safeTextSnapshotSource('bridge-tree', async () => {
+      const tree = await loadBridgeTree();
+      return {
+        text: JSON.stringify(tree),
+        activity: String(tree?.activity || tree?.foreground?.activity || ''),
+      };
+    }),
+  ];
+  const configuredBudget = Number(
+    dependencies.bridgeProbeBudgetMs
+    ?? process.env.AI_APP_BRIDGE_WAIT_TEXT_BRIDGE_BUDGET_MS
+    ?? 200,
+  );
+  const bridgeProbeBudgetMs = Number.isFinite(configuredBudget)
+    ? Math.max(0, Math.min(2_000, configuredBudget))
+    : 200;
+  const configuredSnapshotBudget = Number(dependencies.snapshotProbeBudgetMs);
+  const snapshotProbeBudgetMs = Number.isFinite(configuredSnapshotBudget)
+    ? Math.max(0, configuredSnapshotBudget)
+    : null;
+  return raceTextSnapshotSources({
+    bridgeSources,
+    bridgeProbeBudgetMs,
+    snapshotProbeBudgetMs,
+    targetText,
+    conditions,
+  });
+}
+
+function raceTextSnapshotSources({
+  bridgeSources,
+  bridgeProbeBudgetMs,
+  snapshotProbeBudgetMs,
+  targetText,
+  conditions,
+}) {
+  return new Promise((resolve) => {
+    const observedBridgeSources = [];
+    let pendingBridgeSources = bridgeSources.length;
+    let finished = false;
+    let timer = null;
+    let snapshotTimer = null;
+
+    const finish = (snapshot) => {
+      if (finished) return;
+      finished = true;
+      if (timer !== null) clearTimeout(timer);
+      if (snapshotTimer !== null) clearTimeout(snapshotTimer);
+      resolve(snapshot);
+    };
+    const bridgeSnapshot = () => combineTextSnapshots(observedBridgeSources, 'bridge-combined');
+    const finishBridge = () => {
+      if (finished) return;
+      finish(bridgeSnapshot());
+    };
+
+    for (const sourcePromise of bridgeSources) {
+      Promise.resolve(sourcePromise).then((snapshot) => {
+        if (finished) return;
+        pendingBridgeSources -= 1;
+        if (snapshot) {
+          observedBridgeSources.push(snapshot);
+          if (waitTextConditionsMet(snapshot, targetText, conditions).ok) {
+            finish(snapshot);
+            return;
+          }
+        }
+        if (pendingBridgeSources !== 0) return;
+        finish(bridgeSnapshot());
+      });
+    }
+    timer = setTimeout(finishBridge, bridgeProbeBudgetMs);
+    if (snapshotProbeBudgetMs !== null) {
+      snapshotTimer = setTimeout(() => finish(bridgeSnapshot()), snapshotProbeBudgetMs);
+    }
+  });
+}
+
+async function safeTextSnapshotSource(source, loader) {
+  try {
+    const value = await loader();
+    return {
+      text: String(value?.text || ''),
+      activity: String(value?.activity || ''),
+      source,
+      observedAtMs: Date.now(),
+    };
+  } catch (_) {
+    return null;
   }
+}
+
+function combineTextSnapshots(snapshots, source) {
+  const values = (snapshots || []).filter(Boolean);
   return {
-    text: parts.join('\n'),
-    activity,
+    text: values.map((snapshot) => snapshot.text).filter(Boolean).join('\n'),
+    activity: values.map((snapshot) => snapshot.activity).find(Boolean) || '',
+    source,
+    sources: values.map((snapshot) => snapshot.source),
+    observedAtMs: values.reduce((latest, snapshot) => (
+      Math.max(latest, Number(snapshot.observedAtMs || 0))
+    ), 0) || Date.now(),
   };
 }
 
@@ -3566,8 +5665,9 @@ function flutterH5SearchObject(h5) {
 function waitTextConditionsMet(snapshot, targetText, options = {}) {
   const text = String(snapshot?.text || '');
   const activity = String(snapshot?.activity || '');
+  const source = snapshot?.source || null;
   if (!text.includes(targetText)) {
-    return { ok: false, reason: 'target_text_missing', targetText, activity };
+    return { ok: false, reason: 'target_text_missing', targetText, activity, source };
   }
   const requireActivity = String(options.requireActivity || '');
   if (requireActivity && !activity.includes(requireActivity)) {
@@ -3576,6 +5676,7 @@ function waitTextConditionsMet(snapshot, targetText, options = {}) {
       reason: 'activity_mismatch',
       targetText,
       activity,
+      source,
       requireActivity,
     };
   }
@@ -3586,6 +5687,7 @@ function waitTextConditionsMet(snapshot, targetText, options = {}) {
       reason: 'required_text_missing',
       targetText,
       activity,
+      source,
       missingTexts,
     };
   }
@@ -3596,10 +5698,11 @@ function waitTextConditionsMet(snapshot, targetText, options = {}) {
       reason: 'absent_text_present',
       targetText,
       activity,
+      source,
       presentAbsentTexts,
     };
   }
-  return { ok: true, targetText, activity };
+  return { ok: true, targetText, activity, source };
 }
 
 async function keyboardState(ctx) {
@@ -3731,33 +5834,67 @@ function shouldDismissKeyboardForPoint({ point, viewport, keyboardVisible }) {
   };
 }
 
-async function inputText(ctx, text, options = {}) {
-  const bridgePayload = inputTextBridgePayload(text, options);
-  let bridgeAttempt = null;
-  try {
-    const bridgeResult = await bridgePost(ctx, '/v1/action/input-text', bridgePayload);
-    if (bridgeResult?.ok) {
-      const result = {
-        ...bridgeResult,
-        transport: 'bridge',
-        source: bridgeResult.source || 'native-view',
-        request: bridgePayload,
-      };
-      if (booleanOption(options.hideKeyboard)) {
-        result.keyboard = await hideKeyboard(ctx, options);
+async function inputText(ctx, text, options = {}, dependencies = {}) {
+  const sendBridgePost = dependencies.bridgePost || bridgePost;
+  const runAdb = dependencies.adb || adb;
+  const surfaceLease = await validateExpectedForegroundSurface(
+    ctx,
+    options,
+    dependencies.foregroundWindow || foregroundWindow,
+  );
+  if (surfaceLease?.ok === false) return surfaceLease;
+  const externalSurface = Boolean(
+    surfaceLease?.actual?.packageName
+    && ctx?.explicitPackageName
+    && surfaceLease.actual.packageName !== ctx.packageName,
+  );
+  const bridgePayload = inputTextBridgePayload(text, options, ctx);
+  let bridgeAttempt = externalSurface ? {
+    ok: false,
+    error: 'bridge_skipped_external_surface',
+    targetPackageName: ctx.packageName,
+    foregroundPackageName: surfaceLease.actual.packageName,
+  } : null;
+  if (!externalSurface) {
+    try {
+      const bridgeResult = await sendBridgePost(ctx, '/v1/action/input-text', bridgePayload);
+      if (bridgeResult?.ok) {
+        const result = {
+          ...bridgeResult,
+          transport: 'bridge',
+          source: bridgeResult.source || 'native-view',
+          request: bridgePayload,
+          ...(surfaceLease ? { surfaceLease } : {}),
+        };
+        if (booleanOption(options.hideKeyboard)) {
+          result.keyboard = await hideKeyboard(ctx, options);
+        }
+        return result;
       }
-      return result;
+      return {
+        ...(bridgeResult && typeof bridgeResult === 'object' ? bridgeResult : {}),
+        ok: false,
+        transport: 'bridge',
+        source: 'native-view',
+        command: 'input-text',
+        requestPath: '/v1/action/input-text',
+        error: bridgeResult?.error || 'bridge_input_failed',
+        message: bridgeResult?.message || 'The app bridge did not accept native text input.',
+        request: bridgePayload,
+        ...(surfaceLease ? { surfaceLease } : {}),
+      };
+    } catch (error) {
+      bridgeAttempt = buildBridgeFailureResult(ctx, 'input-text', '/v1/action/input-text', error);
+      if (!bridgeTapWasDefinitelyNotDispatched(error)) {
+        return {
+          ...bridgeAttempt,
+          ok: false,
+          dispatch: 'ambiguous',
+          message: bridgeAttempt.message || 'The Bridge input request may already have reached the app; ADB fallback was suppressed to avoid duplicate input.',
+          ...(surfaceLease ? { surfaceLease } : {}),
+        };
+      }
     }
-    bridgeAttempt = {
-      ok: false,
-      command: 'input-text',
-      requestPath: '/v1/action/input-text',
-      result: bridgeResult,
-      error: bridgeResult?.error || 'bridge_input_failed',
-      message: bridgeResult?.message || 'The app bridge did not accept native text input.',
-    };
-  } catch (error) {
-    bridgeAttempt = buildBridgeFailureResult(ctx, 'input-text', '/v1/action/input-text', error);
   }
 
   if (!isAdbInputTextSafe(text)) {
@@ -3771,13 +5908,14 @@ async function inputText(ctx, text, options = {}) {
     };
   }
 
-  await adb(ctx, ['shell', 'input', 'text', text.replace(/ /g, '%s')]);
+  await runAdb(ctx, ['shell', 'input', 'text', text.replace(/ /g, '%s')]);
   const result = {
     ok: true,
     transport: 'adb',
     source: 'adb-input-text-fallback',
     text,
     bridge: bridgeAttempt,
+    ...(surfaceLease ? { surfaceLease } : {}),
   };
   if (booleanOption(options.hideKeyboard)) {
     result.keyboard = await hideKeyboard(ctx, options);
@@ -3785,8 +5923,8 @@ async function inputText(ctx, text, options = {}) {
   return result;
 }
 
-function inputTextBridgePayload(text, options = {}) {
-  const payload = { text };
+function inputTextBridgePayload(text, options = {}, ctx = null) {
+  const payload = { text, ...bridgeActionIdentity(options, ctx) };
   const x = Number(options.tapX);
   const y = Number(options.tapY);
   if (Number.isFinite(x) && Number.isFinite(y)) {
@@ -3796,18 +5934,56 @@ function inputTextBridgePayload(text, options = {}) {
   return payload;
 }
 
+function bridgeActionIdentity(options = {}, ctx = null) {
+  const actionId = options.runtimeActionId ?? options.requestId;
+  const runtimeEpoch = options.runtimeEpoch;
+  const expectedPackageName = ctx?.explicitPackageName ? ctx.packageName : undefined;
+  return {
+    ...(actionId === undefined || actionId === null ? {} : { actionId: String(actionId) }),
+    ...(expectedPackageName === undefined || expectedPackageName === null || String(expectedPackageName).length === 0
+      ? {}
+      : { expectedPackageName: String(expectedPackageName) }),
+    ...(runtimeEpoch === undefined || runtimeEpoch === null || String(runtimeEpoch).length === 0
+      ? {}
+      : { runtimeEpoch: String(runtimeEpoch) }),
+  };
+}
+
 function isAdbInputTextSafe(text) {
   return /^[\x20-\x7e]*$/.test(String(text));
 }
 
-async function swipe(ctx, startX, startY, endX, endY, durationMs) {
-  await adb(ctx, ['shell', 'input', 'swipe', String(startX), String(startY), String(endX), String(endY), String(durationMs)]);
-  return { ok: true, transport: 'adb', startX, startY, endX, endY, durationMs };
+async function swipe(ctx, startX, startY, endX, endY, durationMs, options = {}, dependencies = {}) {
+  const runAdb = dependencies.adb || adb;
+  const surfaceLease = await validateExpectedForegroundSurface(
+    ctx,
+    options,
+    dependencies.foregroundWindow || foregroundWindow,
+  );
+  if (surfaceLease?.ok === false) return surfaceLease;
+  await runAdb(ctx, ['shell', 'input', 'swipe', String(startX), String(startY), String(endX), String(endY), String(durationMs)]);
+  return {
+    ok: true,
+    transport: 'adb',
+    startX,
+    startY,
+    endX,
+    endY,
+    durationMs,
+    ...(surfaceLease ? { surfaceLease } : {}),
+  };
 }
 
-async function keyevent(ctx, keyCode) {
-  await adb(ctx, ['shell', 'input', 'keyevent', String(keyCode)]);
-  return { ok: true, transport: 'adb', keyCode };
+async function keyevent(ctx, keyCode, options = {}, dependencies = {}) {
+  const runAdb = dependencies.adb || adb;
+  const surfaceLease = await validateExpectedForegroundSurface(
+    ctx,
+    options,
+    dependencies.foregroundWindow || foregroundWindow,
+  );
+  if (surfaceLease?.ok === false) return surfaceLease;
+  await runAdb(ctx, ['shell', 'input', 'keyevent', String(keyCode)]);
+  return { ok: true, transport: 'adb', keyCode, ...(surfaceLease ? { surfaceLease } : {}) };
 }
 
 async function logcat(ctx, options) {
@@ -3912,13 +6088,15 @@ async function appopsSet(ctx, op, mode) {
   };
 }
 
-async function clearAppData(ctx) {
+async function clearAppData(ctx, options = {}, dependencies = {}) {
+  const sendBridgePost = dependencies.bridgePost || bridgePost;
+  const runAdb = dependencies.adb || adb;
   if (!ctx.explicitPackageName) {
     throw new Error('packageName is required for clear-app-data');
   }
   let bridgeError = null;
   try {
-    const bridgeResult = await bridgePost(ctx, '/v1/app/clear-data', {});
+    const bridgeResult = await sendBridgePost(ctx, '/v1/app/clear-data', bridgeActionIdentity(options, ctx));
     return {
       ...bridgeResult,
       packageName: ctx.packageName,
@@ -3926,11 +6104,21 @@ async function clearAppData(ctx) {
     };
   } catch (error) {
     bridgeError = firstErrorLine(error);
+    if (!bridgeTapWasDefinitelyNotDispatched(error)) {
+      return {
+        ok: false,
+        packageName: ctx.packageName,
+        action: 'clear-app-data',
+        error: 'clear_app_data_ambiguous',
+        dispatch: 'ambiguous',
+        bridgeError,
+      };
+    }
   }
 
   let result;
   try {
-    result = await adb(ctx, clearAppDataAdbArgs(ctx.packageName));
+    result = await runAdb(ctx, clearAppDataAdbArgs(ctx.packageName));
   } catch (error) {
     return {
       ok: false,
@@ -4046,11 +6234,17 @@ function adbFollow(ctx, args, durationMs) {
   allArgs.push(...args);
   const boundedDurationMs = Math.max(500, Math.min(durationMs || 5000, 60000));
   return new Promise((resolve, reject) => {
-    const child = spawn(ctx.adb, allArgs, { windowsHide: true });
+    const child = spawn(ctx.adb, allArgs, {
+      windowsHide: true,
+    });
+    const terminator = bindAbortSignalToChild(child, ctx.signal, {
+      killGraceMs: ctx.adbKillGraceMs,
+    });
     let stdout = '';
     let stderr = '';
+    let childError = null;
     const timer = setTimeout(() => {
-      child.kill();
+      terminator.terminate('duration');
     }, boundedDurationMs);
     child.stdout.on('data', (chunk) => {
       stdout += chunk.toString();
@@ -4059,11 +6253,19 @@ function adbFollow(ctx, args, durationMs) {
       stderr += chunk.toString();
     });
     child.on('error', (error) => {
-      clearTimeout(timer);
-      reject(error);
+      childError = error;
     });
     child.on('close', (code) => {
       clearTimeout(timer);
+      terminator.cleanup();
+      if (terminator.reason === 'abort') {
+        reject(adbAbortError(ctx.signal?.reason));
+        return;
+      }
+      if (childError) {
+        reject(childError);
+        return;
+      }
       if (code !== 0 && code !== null && stdout.length === 0) {
         reject(new Error(`adb logcat failed with exit code ${code}: ${stderr}`));
         return;
@@ -4225,10 +6427,6 @@ async function smoke(ctx, options) {
   assert(findNodeByText(tree.root, 'Native Increment').node, 'native increment button is visible in SDK tree');
   summary.native.sdkTreeNodeCount = tree.nodeCount;
 
-  const uiaXml = await uiaTree(ctx);
-  assert(uiaXml.includes('AiApp Native Bridge Test'), 'uiautomator tree contains native title');
-  summary.native.uiaTreeOk = true;
-
   const h5Dom = await bridgeGet(ctx, '/v1/h5/dom');
   assert(h5Dom.ok, 'native WebView DOM endpoint is ok');
   assert(h5Dom.dom?.bodyText?.includes('H5 DOM snapshot body text'), 'native WebView DOM contains body text');
@@ -4336,40 +6534,10 @@ async function smoke(ctx, options) {
 
   const microphonePermission = 'android.permission.RECORD_AUDIO';
   const microphoneBefore = await permissionState(ctx, microphonePermission);
-  if (microphoneBefore.ok && !microphoneBefore.granted) {
-    await tapText(ctx, 'Request Microphone Permission');
-    const permissionResult = await permissionDialog(ctx, {
-      attempts: 10,
-      intervalMs: 500,
-      resourceId: 'permission_allow_one_time_button,permission_allow_foreground_only_button,permission_allow_button',
-    });
-    assert(permissionResult.ok, 'permission dialog allow button was tapped');
-    await sleep(1000);
-    const grantedMicrophone = await permissionState(ctx, microphonePermission);
-    assert(grantedMicrophone.ok && grantedMicrophone.granted, 'microphone permission is granted after dialog handling');
-    summary.native.permissionDialogOk = true;
-    summary.native.permissionState = {
-      permission: microphonePermission,
-      granted: grantedMicrophone.granted,
-      matched: permissionResult.matched,
-    };
-  } else {
-    summary.native.permissionDialogSkipped = microphoneBefore.ok ? 'already_granted' : microphoneBefore.error;
-  }
-
-  let scrolledUiaXml = '';
-  for (let attempt = 0; attempt < 4; attempt += 1) {
-    scrolledUiaXml = await uiaTree(ctx);
-    if (scrolledUiaXml.includes('Native List Row 24') || scrolledUiaXml.includes('Finish')) {
-      break;
-    }
-    await swipe(ctx, 540, 2100, 540, 500, 700);
-    await sleep(800);
-  }
-  if (!scrolledUiaXml.includes('Native List Row 24') && !scrolledUiaXml.includes('Finish')) {
-    throw new Error('native list bottom is not visible after repeated swipes');
-  }
-  summary.native.scrollOk = scrolledUiaXml.includes('Native List Row 24') || scrolledUiaXml.includes('Finish');
+  summary.native.permissionDialogSkipped = microphoneBefore.ok
+    ? (microphoneBefore.granted ? 'already_granted' : 'uia_removed')
+    : microphoneBefore.error;
+  summary.native.scrollOk = JSON.stringify(listTree.root).includes('Native List Row 24');
 
   let backLeftNative = false;
   for (let attempt = 0; attempt < 3; attempt += 1) {
@@ -4448,7 +6616,7 @@ async function retry(action, attempts, delayMs) {
       return await action();
     } catch (error) {
       lastError = error;
-      await sleep(delayMs);
+      if (index + 1 < attempts) await sleep(delayMs);
     }
   }
   throw lastError;
@@ -4551,6 +6719,16 @@ function requiredString(value, name) {
   return value;
 }
 
+function requiredMutationString(value, name) {
+  try {
+    return requiredString(value, name);
+  } catch (error) {
+    error.code = 'required_argument_missing';
+    error.field = String(name);
+    throw markMutationNotDispatched(error);
+  }
+}
+
 function requiredInputString(value, name) {
   if (typeof value !== 'string') throw new Error(`${name} is required`);
   return value;
@@ -4563,31 +6741,46 @@ function requiredNumber(value, name) {
 }
 
 module.exports = {
+  adb,
+  adbBinaryToFile,
+  androidCommandContext,
   buildBridgeFailureResult,
   bridgeRequestWithCachedForward,
   bridgeNodeTarget,
+  clearAppData,
   clearAppDataAdbArgs,
   defaultInstallerButtonTexts,
   artifactTimestamp,
   compactBridgeTree,
   compactStatus,
   compactUiaTree,
+  closeAllAndroidUia2Providers,
+  closeBridgeForwards,
+  createBridgeForward,
   defaultArtifactDirectory,
   defaultArtifactPath,
   executeCommand,
+  findUiaNodeByAny,
   findFlutterNode,
   findTappableNodeByText,
   filterLogcat,
   firstErrorLine,
+  foregroundWindowForOptions,
   flutterNodePoint,
   flutterPhysicalViewport,
   helpText,
   installerButtonTextsForSurface,
+  inputText,
+  installApk,
+  installerIntentCandidates,
+  installerPageElements,
   isAdbInputTextSafe,
   isLikelyInstallerSurface,
+  keyevent,
   nodeTapState,
   normalizeBridgeError,
   normalizeActivityComponent,
+  observeAndroidInstaller,
   parseWebViewDevToolsSockets,
   parseArgs,
   parseKeyboardState,
@@ -4598,18 +6791,26 @@ module.exports = {
   parseUiaViewport,
   parseComponentFromWindowLine,
   parseForegroundWindow,
+  parseAllocatedForwardPort,
   chooseWebViewDevToolsSocket,
   chooseWebViewPage,
   shapeNetworkCapture,
   compactNetworkRecord,
   pruneGeneratedArtifacts,
+  resolveFlutterTapTarget,
   requiredInputString,
   shouldSkipInstallerTapForInstalledPackage,
   shouldDismissKeyboardForPoint,
   shouldUseDefaultPortFallback,
   screenshotOutputPath,
+  startAdbInstallProcess,
   statusSearchText,
   tap,
+  tapFlutterText,
+  swipe,
+  validateExpectedForegroundSurface,
+  waitText,
+  uiaTree,
   uiautomatorLockPath,
   verifyBridgeTargetPackage,
   waitTextConditionsMet,

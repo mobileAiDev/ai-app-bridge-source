@@ -2,12 +2,13 @@
 
 ## Goal
 
-Add a browser-page AI Bridge that lets an agent communicate with a running web
-application at the application layer. The web bridge should be isolated from
-Android/Flutter runtime code and should reuse the existing evidence loop:
+Provide a browser-page AI Bridge that lets an agent communicate with a running
+web application at the application layer. The Web provider is isolated from
+platform-specific Android/Flutter implementation while joining the same
+canonical operation and evidence loop:
 
 ```text
-agent command -> page SDK action -> app evidence -> agent verification
+capabilities/run -> observable operation -> page SDK action -> FactStore evidence -> agent decision
 ```
 
 ## Scope
@@ -60,10 +61,11 @@ The exact source layout can change, but the package boundary should stay clear:
 browser SDK code lives under `web/`, desktop provider code lives under
 `desktop/ai-app-bridge-cli/`.
 
-The web provider should be session-based. Unlike current Android commands,
-which can be executed by spawning the CLI for a single request, web SDK
-connections require a long-lived session registry. The MCP/desktop process
-should own that registry or start a managed session server.
+The Web provider is session-based because SDK connections require a long-lived
+registry. The desktop MCP process owns that registry or a managed session
+server. Android, Web, iOS, and Flutter still enter through the same
+`capabilities`/`run` contract and operation controller; provider lifetime does
+not create another product entry or execution model.
 
 ## Transport
 
@@ -129,7 +131,11 @@ createAiAppBridge({
 });
 ```
 
-## Desktop/MCP Commands
+## Canonical MCP commands
+
+MCP exposes only `capabilities` and `run`. The names below are commands
+discovered through `capabilities` and executed through `run`, not direct MCP
+tools.
 
 Web commands should use `sessionId`, not Android `packageName`.
 
@@ -151,12 +157,14 @@ web-wait
 web-scroll
 ```
 
-Current Android MCP rules remain unchanged. Web commands must not relax the
-Android requirement that app-specific commands pass `packageName` or explicit
-`port`.
+Canonical target validation requires Android app commands to pass `packageName`
+or explicit `port`, while Web commands pass `sessionId` and, when needed,
+`targetId`.
 
-Multi-step Web flows use the shared MCP `batch` command with web steps instead
-of a separate `web-batch` command.
+Multi-step Web flows use `batch` as an observable Script operation. Both
+`managed` and `autonomous` modes persist progress and remain queryable,
+pausable, resumable, cancellable, and open to agent intervention through
+`execution`.
 
 The command registry should distinguish target kinds instead of using the
 current Android-only `targetApp` concept for every target:
@@ -168,6 +176,13 @@ targetKind: none | android-app | web-target
 `android-app` keeps the current `packageName`/`port` guard. `web-target`
 requires `sessionId` or a unique `targetId`. If a session has multiple live
 targets, commands must return `web_target_ambiguous` with candidates.
+
+Every normal result includes mandatory `_feedback`. The provider reports
+mechanical dispatch, target, DOM/surface generation, and persistence facts; the
+agent decides semantic success. Web logs, network, state, events, DOM summaries,
+artifact references, operation progress, and receipts are appended to the Host
+segmented mmap FactStore. Host SQLite is only an independent 1 GiB rebuildable
+query projection and never stores authoritative payloads.
 
 Suggested target IDs:
 
@@ -278,6 +293,6 @@ Do not publish until:
 
 - package name and public API are stable
 - generated package contents are reviewed
-- compatibility gate for existing Android/Flutter/CLI/MCP passes
+- canonical MCP/provider regression gate passes across Android, Flutter, iOS, and Web
 - npm auth is provided out of band through environment/local npm config
 - final publish approval is explicit

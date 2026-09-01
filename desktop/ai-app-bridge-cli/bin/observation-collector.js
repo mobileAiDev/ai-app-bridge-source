@@ -1,8 +1,11 @@
 'use strict';
 
 const { spawn: spawnProcess } = require('node:child_process');
+const { canonicalTargetFor, canonicalizeTargetArgs } = require('./target-identity');
 
 const evidenceStreams = ['logs', 'network', 'state', 'events'];
+const defaultObservationChannels = ['status', ...evidenceStreams];
+const allowedObservationChannels = new Set([...defaultObservationChannels, 'device-log']);
 const defaultDeviceLogBuffers = ['main', 'system', 'crash'];
 const sensitiveDeviceLogBuffers = new Set(['radio', 'security', 'kernel']);
 const allowedDeviceLogBuffers = new Set([...defaultDeviceLogBuffers, ...sensitiveDeviceLogBuffers]);
@@ -67,6 +70,7 @@ class ObservationCollector {
     this.inactiveTargetTtlMs = positiveNumber(inactiveTargetTtlMs, 'inactiveTargetTtlMs');
     this.running = false;
     this.targets = new Map();
+    this.inFlightPolls = new Set();
     this.deviceLogs = new Map();
     this.retiredDeviceLogDrains = new Set();
     this.targetEvictions = 0;
@@ -83,6 +87,7 @@ class ObservationCollector {
     const existing = this.targets.get(target.key);
     if (existing) {
       existing.args = { ...existing.args, ...target.args };
+      if (target.channelsExplicit) existing.channels = [...target.channels];
       if (target.deviceLogScope === 'device') {
         existing.deviceLogScope = 'device';
         existing.deviceLogBuffers = orderedDeviceLogBuffers([
@@ -117,7 +122,9 @@ class ObservationCollector {
       lastActionId: null,
       lastActionAtMs: null,
       actionTimeline: [],
+      channels: [...target.channels],
       pollTimer: null,
+      pollPromise: null,
       polling: false,
     };
     this.targets.set(state.key, state);
@@ -127,6 +134,29 @@ class ObservationCollector {
       this.startDeviceLogForTarget(state);
     }
     return { registered: true, target: publicTarget(state) };
+  }
+
+  lookup(command, args = {}) {
+    const target = observationTargetFor(command, args);
+    if (!target) return null;
+    const existing = this.targets.get(target.key);
+    return existing ? publicTarget(existing) : null;
+  }
+
+  async unregister(command, args = {}) {
+    const target = observationTargetFor(command, args);
+    if (!target) {
+      return { unregistered: false, ignored: true, reason: 'observable_target_required' };
+    }
+    const existing = this.targets.get(target.key);
+    if (!existing) {
+      return { unregistered: false, target: null, reason: 'not_registered' };
+    }
+    const publicExisting = publicTarget(existing);
+    const inFlightPoll = existing.pollPromise;
+    this.removeTarget(existing, 'explicit');
+    if (inFlightPoll) await Promise.resolve(inFlightPoll).catch(() => {});
+    return { unregistered: true, target: publicExisting };
   }
 
   noteAction(target, actionId, timings = {}) {
@@ -197,6 +227,9 @@ class ObservationCollector {
       while (deviceLog.lines.length > 0) this.flushDeviceLog(deviceLog, false);
       if (deviceLog.child && typeof deviceLog.child.kill === 'function') deviceLog.child.kill();
       deviceLog.child = null;
+    }
+    while (this.inFlightPolls.size > 0) {
+      await Promise.allSettled([...this.inFlightPolls]);
     }
     await Promise.allSettled([
       ...[...this.deviceLogs.values()].map((deviceLog) => deviceLog.drainPromise).filter(Boolean),
@@ -279,8 +312,24 @@ class ObservationCollector {
     target.pollTimer = this.timers.setTimeout(() => {
       target.pollTimer = null;
       target.nextPollAtMs = null;
-      void this.pollTarget(target);
+      this.trackPoll(target);
     }, delayMs);
+  }
+
+  trackPoll(target) {
+    const poll = this.pollTarget(target);
+    target.pollPromise = poll;
+    this.inFlightPolls.add(poll);
+    poll.then(
+      () => {
+        this.inFlightPolls.delete(poll);
+        if (target.pollPromise === poll) target.pollPromise = null;
+      },
+      () => {
+        this.inFlightPolls.delete(poll);
+        if (target.pollPromise === poll) target.pollPromise = null;
+      },
+    );
   }
 
   async pollTarget(target) {
@@ -295,9 +344,13 @@ class ObservationCollector {
       if (target.lastStatusAtMs === null || this.clock() - target.lastStatusAtMs >= this.statusIntervalMs) {
         await this.pullStatus(target);
       }
+      if (!this.running || this.targets.get(target.key) !== target) return;
       const pulls = await Promise.allSettled(
-        evidenceStreams.map((stream) => this.pullEvidence(target, stream)),
+        target.channels
+          .filter((stream) => evidenceStreams.includes(stream))
+          .map((stream) => this.pullEvidence(target, stream)),
       );
+      if (!this.running || this.targets.get(target.key) !== target) return;
       const failedPull = pulls.find((pull) => pull.status === 'rejected');
       if (failedPull) throw failedPull.reason;
       target.failureCount = 0;
@@ -321,7 +374,8 @@ class ObservationCollector {
 
   async pullStatus(target) {
     const command = commandFor(target.kind, 'status');
-    const result = await this.rawRunner(command, { ...target.args });
+    const args = observationPollArgs(target);
+    const result = await this.rawRunner(command, args);
     assertSuccessfulResult(command, result);
     const runtimeEpoch = runtimeEpochFor(target.kind, result);
     const changed = target.runtimeEpoch !== null
@@ -333,20 +387,21 @@ class ObservationCollector {
     }
     if (runtimeEpoch !== null) target.runtimeEpoch = runtimeEpoch;
     target.lastStatusAtMs = this.clock();
-    await this.recordEvidence(command, { ...target.args }, result, this.evidenceContext(target, {
-      generationChanged: changed,
-      sinceId: null,
-    }));
+    if (target.channels.includes('status')) {
+      await this.recordEvidence(command, args, result, this.evidenceContext(target, {
+        generationChanged: changed,
+        sinceId: null,
+      }));
+    }
   }
 
   async pullEvidence(target, stream) {
     const command = commandFor(target.kind, stream);
     const sinceId = target.cursors[stream];
-    const args = {
-      ...target.args,
+    const args = observationPollArgs(target, {
       limit: this.captureLimit,
       ...(sinceId === null ? {} : { sinceId }),
-    };
+    });
     const result = await this.rawRunner(command, args);
     assertSuccessfulResult(command, result);
     await this.recordEvidence(command, args, result, this.evidenceContext(target, { sinceId }));
@@ -686,49 +741,62 @@ class ObservationCollector {
 
 function observationTargetFor(command, args = {}) {
   const name = String(command || '');
+  const normalizedArgs = canonicalizeTargetArgs(name, args);
+  const identity = canonicalTargetFor(name, normalizedArgs);
+  const channels = normalizeObservationChannels(
+    normalizedArgs.observerChannels,
+    normalizedArgs.deviceLogScope,
+  );
+  const channelsExplicit = normalizedArgs.observerChannels !== undefined
+    && normalizedArgs.observerChannels !== null;
   if (name.startsWith('ios-')) {
-    const deviceId = stringPart(args.deviceId);
-    const bundleId = stringPart(args.bundleId);
     // A device id alone identifies hardware, not an observable app runtime.
-    if (!bundleId && !args.runtimeUrl) return null;
+    if (!identity.bundleId && !identity.runtimeUrl) return null;
     return {
-      kind: 'ios',
-      key: identityKey('ios', deviceId, bundleId),
-      args: pickDefined(args, ['deviceId', 'bundleId', 'iosHost', 'iosPort', 'runtimeUrl']),
-      deviceId,
-      bundleId,
+      ...identity,
+      args: pickDefined(normalizedArgs, ['deviceId', 'bundleId', 'iosHost', 'iosPort', 'runtimeUrl']),
+      channels,
+      channelsExplicit,
     };
   }
   if (name.startsWith('web-')) {
-    const sessionId = stringPart(args.sessionId);
-    const targetId = stringPart(args.targetId);
-    if (!sessionId) return null;
+    if (!identity.sessionId) return null;
     return {
-      kind: 'web',
-      key: identityKey('web', sessionId, targetId),
-      args: pickDefined({ ...args, targetId }, ['sessionId', 'targetId']),
-      sessionId,
-      targetId,
+      ...identity,
+      args: pickDefined(normalizedArgs, ['sessionId', 'targetId']),
+      channels,
+      channelsExplicit,
     };
   }
-  const packageName = stringPart(args.packageName);
-  if (!packageName) return null;
-  const serial = stringPart(args.serial);
+  if (identity.kind !== 'android' || (!identity.packageName && !identity.port)) return null;
   return {
-    kind: 'android',
-    key: identityKey('android', serial, packageName),
-    args: pickDefined(args, ['serial', 'packageName', 'port', 'adb', 'adbPath']),
-    serial,
-    packageName,
-    deviceLogScope: normalizeDeviceLogScope(args.deviceLogScope),
-    deviceLogBuffers: normalizeDeviceLogBuffers(args.deviceLogBuffers),
+    ...identity,
+    args: pickDefined(normalizedArgs, ['serial', 'packageName', 'port', 'adb', 'adbPath']),
+    deviceLogScope: normalizeDeviceLogScope(normalizedArgs.deviceLogScope),
+    deviceLogBuffers: normalizeDeviceLogBuffers(normalizedArgs.deviceLogBuffers),
+    channels,
+    channelsExplicit,
   };
 }
 
 function publicTarget(target) {
-  const base = { kind: target.kind, key: target.key };
-  if (target.kind === 'android') return { ...base, serial: target.serial, packageName: target.packageName };
-  if (target.kind === 'ios') return { ...base, deviceId: target.deviceId, bundleId: target.bundleId };
+  const base = { kind: target.kind, key: target.key, channels: [...target.channels] };
+  if (target.kind === 'android') {
+    return {
+      ...base,
+      serial: target.serial,
+      packageName: target.packageName,
+      ...(target.port ? { port: target.port } : {}),
+    };
+  }
+  if (target.kind === 'ios') {
+    return {
+      ...base,
+      deviceId: target.deviceId,
+      bundleId: target.bundleId,
+      ...(target.runtimeUrl ? { runtimeUrl: target.runtimeUrl } : {}),
+    };
+  }
   return { ...base, sessionId: target.sessionId, targetId: target.targetId };
 }
 
@@ -740,6 +808,19 @@ function targetKeyValue(target) {
 function commandFor(kind, stream) {
   if (kind === 'android') return stream;
   return `${kind}-${stream}`;
+}
+
+function observationPollArgs(target, extra = {}) {
+  return {
+    ...target.args,
+    ...extra,
+    ...(target.kind === 'android' ? {
+      // Persistent observation is best-effort read-only work. It must yield to
+      // user actions and must never reset a shared ADB transport after timeout.
+      adbSerialPriority: 'background',
+      adbTimeoutRecovery: false,
+    } : {}),
+  };
 }
 
 function runtimeEpochFor(kind, result) {
@@ -763,14 +844,6 @@ function assertSuccessfulResult(command, result) {
   if (result && typeof result === 'object' && result.ok === false) {
     throw new Error(`${command}: ${result.error || result.message || 'failed'}`);
   }
-}
-
-function identityKey(kind, first, second) {
-  return `${kind}:${JSON.stringify([first, second])}`;
-}
-
-function stringPart(value) {
-  return value === undefined || value === null ? '' : String(value);
 }
 
 function pickDefined(source, keys) {
@@ -832,6 +905,26 @@ function normalizeDeviceLogScope(value) {
   return String(value || '').trim().toLowerCase() === 'device' ? 'device' : null;
 }
 
+function normalizeObservationChannels(value, deviceLogScope) {
+  const requested = value === undefined || value === null
+    ? [...defaultObservationChannels]
+    : (Array.isArray(value) ? value : String(value).split(','));
+  const normalized = [];
+  for (const entry of requested) {
+    const channel = String(entry).trim().toLowerCase();
+    if (!channel) continue;
+    const canonical = channel === 'ui' ? 'events' : channel;
+    if (!allowedObservationChannels.has(canonical)) {
+      throw new TypeError(`unknown observer channel: ${entry}`);
+    }
+    if (!normalized.includes(canonical)) normalized.push(canonical);
+  }
+  if (normalizeDeviceLogScope(deviceLogScope) === 'device' && !normalized.includes('device-log')) {
+    normalized.push('device-log');
+  }
+  return normalized;
+}
+
 function orderedDeviceLogBuffers(values) {
   const unique = new Set(values.filter((value) => allowedDeviceLogBuffers.has(value)));
   return [...defaultDeviceLogBuffers, ...['radio', 'security', 'kernel']]
@@ -878,5 +971,7 @@ function utf8Tail(value, maxBytes) {
 
 module.exports = {
   ObservationCollector,
+  defaultObservationChannels,
+  normalizeObservationChannels,
   observationTargetFor,
 };

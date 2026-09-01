@@ -22,9 +22,12 @@ Supported targets:
 - iOS native apps through `AiAppBridgeIOS` for UIKit/WKWebView/logs/network/state/events plus WebDriverAgent/XCUITest for screenshots, UI tree, tap, input, swipe, and system UI
 - Desktop Web Bridge sessions through the browser SDK for DOM, logs, network, state, events, whitelisted commands, click/input/wait, and scroll
 
-MCP command domains: `core` (`status`, `tree`, `uia-tree`, `screenshot`, `logs`, `network`, `state`, `events`), `app` (install, clear data, launch, freeze/thaw, permissions, appops), `action` (tap, input, swipe, keyevent, wait, keyboard), `flutter`, `webview`, `ios`, `web`, `diagnostics`, and `advanced` (`batch`, port forwarding).
+MCP command domains: `core` (`status`, `tree`, `uia-tree`, `screenshot`, `logs`, `network`, `state`, `events`), `app` (install, clear data, launch, freeze/thaw, permissions, appops), `action` (tap, input, swipe, keyevent, wait, keyboard), `flutter`, `webview`, `ios`, `web`, `diagnostics`, and `advanced` (`intent`, `batch`, `execution`, port forwarding).
 
-The default MCP surface is compact: call `capabilities` to discover domains, commands, and options, then call `run` with the chosen command.
+The MCP product surface defines only `capabilities` and `run`: discover domains,
+commands, and options through `capabilities`, then execute the chosen command
+through `run`. High-level command names are domain syntax inside that one
+operation protocol.
 
 ## What It Solves
 
@@ -45,7 +48,7 @@ android/ai-app-bridge-gradle-plugin   Debug build instrumentation plugin
 ios/ai-app-bridge-ios                 iOS Swift runtime SDK
 flutter/ai_app_bridge_flutter         Flutter plugin
 web/ai-app-bridge-web                 Browser SDK for desktop Web Bridge sessions
-desktop/ai-app-bridge-cli             Node CLI and MCP stdio server
+desktop/ai-app-bridge-cli             Desktop MCP provider and internal command adapters
 examples/android-native-sample        Clean Android sample app
 examples/ios-native-sample            Clean iOS sample app for runtime install validation
 docs                                  Design, integration, and test notes
@@ -63,11 +66,13 @@ docs                                  Design, integration, and test notes
 - Flutter H5 operations and DOM snapshots through a Dart-side H5 adapter registry
 - Desktop Web Bridge sessions with browser SDK DOM/log/network/state/event evidence and whitelisted page commands
 - Logs, network requests, state records, and event buffers with incremental `sinceId` / `sinceMs` reads
-- Host-side mmap-backed fact cache with bounded per-stream quotas, opaque cursors, and persisted action/evidence correlation
+- Host, Android, iOS, and Flutter-iOS segmented-mmap fact stores with independent partition quotas, opaque cursors, recovery, and action/evidence correlation
 - Coalesced native, Flutter, and Web UI change/animation observation with explicit changed/stable events
-- Target connection reuse, same-target action serialization, idempotency keys, and additive structured feedback
+- Target connection reuse, same-target action serialization, idempotency keys, and mandatory structured feedback
+- Observable Intent and Script operations with live progress, agent decisions,
+  safe-point pause/resume, cancellation, and FactStore-backed intervention
 - Debug Gradle plugin support for OkHttp auto capture
-- Node CLI / MCP stdio server for connecting AI tools to runtime capabilities
+- Desktop MCP stdio provider for connecting AI tools to runtime capabilities
 
 UI observation records bounded semantic/render change bursts, focus and input
 metadata, dialogs/windows/routes, and stable points. It is not continuous video
@@ -155,15 +160,10 @@ AiAppBridge.shared.start(appName: "your_ios_app")
 #endif
 ```
 
-Install the desktop CLI and verify the full-control stack:
+Install and configure the desktop MCP provider, then discover `ios-doctor` and
+`ios-setup` through `capabilities` and execute them through `run`.
 
-```bash
-npm install -g @mobileaidev/ai-app-bridge
-ai-app-bridge ios-doctor --device-id <device-or-udid> --bundle-id <ios.bundle.id>
-ai-app-bridge ios-setup --device-id <device-or-udid> --bundle-id <ios.bundle.id> --team-id <APPLE_TEAM_ID> --start-wda
-```
-
-Full iOS control requires Xcode, a trusted/unlocked device with Developer Mode enabled, the app debug runtime, and WebDriverAgent/XCUITest signed and reachable. The CLI vendors `appium-webdriveragent` and can start it with `ios-setup --start-wda --team-id <APPLE_TEAM_ID>`, using a unique default WDA bundle id unless `--wda-bundle-id` is supplied. On physical devices, reuse the WDA URL returned by setup; it may be a CoreDevice tunnel such as `http://[fdxx::1]:8100` rather than `127.0.0.1`.
+Full iOS control requires Xcode, a trusted/unlocked device with Developer Mode enabled, the app debug runtime, and WebDriverAgent/XCUITest signed and reachable. The desktop package vendors `appium-webdriveragent`; invoke `ios-setup` through MCP `run` with `startWda` and `teamId`, using a unique default WDA bundle id unless `wdaBundleId` is supplied. On physical devices, reuse the WDA URL returned by setup; it may be a CoreDevice tunnel such as `http://[fdxx::1]:8100` rather than `127.0.0.1`.
 
 ## Flutter Quick Start
 
@@ -204,6 +204,17 @@ AiAppBridge.instance.registerH5Adapter(
 ```
 
 ## Connect an AI Agent
+
+Every normal result includes `_feedback`; it cannot be disabled. `auto` returns
+immediate mechanical evidence and `full` may wait for correlated UI evidence.
+Only the agent decides whether those facts satisfy the business goal. Intent,
+Script, and proxies such as `install-apk` are observable operations in both
+`managed` and `autonomous` modes, and can be monitored or controlled through
+the `execution` command while they run.
+
+Segmented mmap is the only authoritative fact-payload store. Host SQLite is an
+independent 1 GiB rebuildable query projection; it neither stores payloads nor
+shares mmap quotas or eviction.
 
 ### Required instructions for AI agents and model clients
 

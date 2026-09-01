@@ -11,20 +11,30 @@ const {
   bridgeRequestWithCachedForward,
   bridgeNodeTarget,
   artifactTimestamp,
+  clearAppData,
   clearAppDataAdbArgs,
   compactBridgeTree,
   compactStatus,
   compactUiaTree,
+  createBridgeForward,
   defaultArtifactDirectory,
   defaultArtifactPath,
   defaultInstallerButtonTexts,
+  executeCommand,
+  findUiaNodeByAny,
   findFlutterNode,
   findTappableNodeByText,
   filterLogcat,
+  foregroundWindowForOptions,
   flutterNodePoint,
   flutterPhysicalViewport,
   helpText,
+  installApk,
+  observeAndroidInstaller,
   installerButtonTextsForSurface,
+  installerIntentCandidates,
+  installerPageElements,
+  inputText,
   isAdbInputTextSafe,
   isLikelyInstallerSurface,
   normalizeBridgeError,
@@ -39,29 +49,38 @@ const {
   parseUiaViewport,
   parseComponentFromWindowLine,
   parseForegroundWindow,
+  parseAllocatedForwardPort,
   chooseWebViewDevToolsSocket,
   chooseWebViewPage,
   shapeNetworkCapture,
   compactNetworkRecord,
   pruneGeneratedArtifacts,
+  resolveFlutterTapTarget,
   shouldSkipInstallerTapForInstalledPackage,
   shouldDismissKeyboardForPoint,
   shouldUseDefaultPortFallback,
   screenshotOutputPath,
+  keyevent,
   statusSearchText,
+  swipe,
   tap,
+  tapFlutterText,
+  waitText,
+  uiaTree,
   uiautomatorLockPath,
   verifyBridgeTargetPackage,
   waitTextConditionsMet,
   withFileLock,
 } = require('../bin/ai-app-bridge.js');
+const { uiElementsFromFlutterTree } = require('../bin/ui-observation-summary.js');
 
 const cliPath = path.join(__dirname, '..', 'bin', 'ai-app-bridge.js');
 const mcpPath = path.join(__dirname, '..', 'bin', 'mcp-server.js');
-const { buildBridgeCliArgs, defaultArtifactDirFor, runBatch } = require('../bin/mcp-server.js');
+const { boundedShutdownGraceMs, executeScriptPlan } = require('../bin/mcp-server.js');
 const {
   IOSBridgeProvider,
   formatHostForUrl,
+  runtimeActionPayload,
   selectDeviceFromList,
   shapeDevice,
   wdaSessionIdFromResponse,
@@ -118,6 +137,28 @@ function withCwd(directory, fn) {
   }
 }
 
+test('automatic bridge forwarding allocates a target-exclusive host port', async () => {
+  const calls = [];
+  const automatic = await createBridgeForward({ explicitPort: false }, 18080, async (_ctx, args) => {
+    calls.push(args);
+    return { stdout: '50041\n' };
+  });
+  const explicit = await createBridgeForward({ explicitPort: true, port: 18091 }, 18091, async (_ctx, args) => {
+    calls.push(args);
+    return { stdout: '' };
+  });
+
+  assert.deepEqual(automatic, { hostPort: 50041, dynamic: true });
+  assert.deepEqual(explicit, { hostPort: 18091, dynamic: false });
+  assert.deepEqual(calls, [
+    ['forward', 'tcp:0', 'tcp:18080'],
+    ['forward', 'tcp:18091', 'tcp:18091'],
+  ]);
+  assert.equal(parseAllocatedForwardPort('65535\n'), 65535);
+  assert.equal(parseAllocatedForwardPort('0\n'), null);
+  assert.equal(parseAllocatedForwardPort('not-a-port'), null);
+});
+
 test('cached-forward recovery never replays a mutating bridge request', async () => {
   const invalidated = [];
   const ensures = [];
@@ -160,12 +201,17 @@ test('coordinate tap uses one app-local bridge action to return the actual compo
   const result = await tap({
     explicitPackageName: true,
     packageName: 'com.example.app',
-  }, 12, 34, { feedback: 'auto', runtimeActionId: 'runtime-action-1' }, {
+  }, 12, 34, { feedback: 'auto', appLocalAction: true, runtimeActionId: 'runtime-action-1' }, {
     foregroundWindow: async () => ({ ok: true, packageName: 'com.example.app' }),
     bridgePost: async (_ctx, requestPath, payload) => {
       bridgeCalls += 1;
       assert.equal(requestPath, '/v1/action/tap');
-      assert.deepEqual(payload, { x: 12, y: 34, actionId: 'runtime-action-1' });
+      assert.deepEqual(payload, {
+        x: 12,
+        y: 34,
+        actionId: 'runtime-action-1',
+        expectedPackageName: 'com.example.app',
+      });
       return {
         ok: true,
         target: { className: 'android.widget.Button', resourceName: 'com.example.app:id/save' },
@@ -182,7 +228,75 @@ test('coordinate tap uses one app-local bridge action to return the actual compo
   assert.equal(result.target.resourceName, 'com.example.app:id/save');
 });
 
-test('coordinate tap keeps feedback-off and non-app foreground paths on one ADB action', async () => {
+test('coordinate tap keeps the same dispatch transport when feedback depth changes', async () => {
+  const transports = [];
+  let feedbackOffResult;
+  let bridgeCalls = 0;
+  let adbCalls = 0;
+  const context = { explicitPackageName: true, packageName: 'com.example.app' };
+  const dependencies = {
+    foregroundWindow: async () => ({ ok: true, packageName: 'com.example.app' }),
+    bridgePost: async () => {
+      bridgeCalls += 1;
+      return { ok: true, handledDown: true, handledUp: true };
+    },
+    adb: async () => { adbCalls += 1; },
+  };
+
+  for (const feedback of ['off', 'auto', 'full']) {
+    const result = await tap(context, 10, 20, { feedback }, dependencies);
+    if (feedback === 'off') feedbackOffResult = result;
+    transports.push(result.transport);
+  }
+
+  assert.deepEqual(transports, ['adb', 'adb', 'adb']);
+  assert.deepEqual(feedbackOffResult, { ok: true, transport: 'adb', x: 10, y: 20 });
+  assert.equal(bridgeCalls, 0);
+  assert.equal(adbCalls, 3);
+});
+
+test('ADB tap registers a correlated runtime lease and rejects a stale runtime epoch', async () => {
+  const calls = [];
+  let adbCalls = 0;
+  const context = { explicitPackageName: true, packageName: 'com.example.app' };
+  const leased = await tap(context, 10, 20, {
+    runtimeActionId: 'action-lease-1',
+    runtimeEpoch: 'runtime-1',
+  }, {
+    bridgePost: async (_ctx, requestPath, payload) => {
+      calls.push([requestPath, payload]);
+      return { ok: true, actionId: payload.actionId, debugBridge: { runtimeEpoch: 'runtime-1' } };
+    },
+    adb: async () => { adbCalls += 1; },
+  });
+  assert.equal(leased.ok, true);
+  assert.equal(leased.actionLease.actionId, 'action-lease-1');
+  assert.deepEqual(calls[0], ['/v1/action/lease', {
+    actionId: 'action-lease-1',
+    expectedPackageName: 'com.example.app',
+    runtimeEpoch: 'runtime-1',
+    durationMs: 2000,
+  }]);
+  assert.equal(adbCalls, 1);
+
+  const rejected = await tap(context, 30, 40, {
+    runtimeActionId: 'action-lease-2',
+    runtimeEpoch: 'stale-runtime',
+  }, {
+    bridgePost: async () => ({
+      ok: false,
+      error: 'runtime_epoch_mismatch',
+      expectedRuntimeEpoch: 'stale-runtime',
+      actualRuntimeEpoch: 'runtime-2',
+    }),
+    adb: async () => { adbCalls += 1; },
+  });
+  assert.equal(rejected.ok, false);
+  assert.equal(rejected.error, 'runtime_epoch_mismatch');
+  assert.equal(adbCalls, 1);
+});
+
+test('coordinate tap uses one ADB action when the foreground app is outside the bridge target', async () => {
   let bridgeCalls = 0;
   let foregroundCalls = 0;
   let adbCalls = 0;
@@ -199,13 +313,13 @@ test('coordinate tap keeps feedback-off and non-app foreground paths on one ADB 
   };
   const context = { explicitPackageName: true, packageName: 'com.example.app' };
 
-  const fast = await tap(context, 1, 2, { feedback: 'off' }, dependencies);
-  const systemUi = await tap(context, 3, 4, { feedback: 'auto' }, dependencies);
+  const fast = await tap(context, 1, 2, { feedback: 'off', appLocalAction: true }, dependencies);
+  const systemUi = await tap(context, 3, 4, { feedback: 'auto', appLocalAction: true }, dependencies);
 
   assert.equal(fast.transport, 'adb');
   assert.equal(systemUi.transport, 'adb');
   assert.equal(systemUi.targetFeedback.reason, 'foreground_package_mismatch');
-  assert.equal(foregroundCalls, 1);
+  assert.equal(foregroundCalls, 2);
   assert.equal(bridgeCalls, 0);
   assert.equal(adbCalls, 2);
 });
@@ -217,7 +331,7 @@ test('coordinate tap falls back only before bridge dispatch and never after ambi
   const unavailable = new Error('bridge endpoint unavailable');
   unavailable.aiAppBridgeRequestNotStarted = true;
 
-  const fallback = await tap(context, 7, 8, { feedback: 'auto' }, {
+  const fallback = await tap(context, 7, 8, { feedback: 'auto', appLocalAction: true }, {
     foregroundWindow,
     bridgePost: async () => { throw unavailable; },
     adb: async () => { adbCalls += 1; },
@@ -227,7 +341,7 @@ test('coordinate tap falls back only before bridge dispatch and never after ambi
   assert.equal(adbCalls, 1);
 
   await assert.rejects(
-    tap(context, 9, 10, { feedback: 'auto' }, {
+    tap(context, 9, 10, { feedback: 'auto', appLocalAction: true }, {
       foregroundWindow,
       bridgePost: async () => { throw new Error('socket closed after request'); },
       adb: async () => { adbCalls += 1; },
@@ -235,6 +349,280 @@ test('coordinate tap falls back only before bridge dispatch and never after ambi
     /socket closed after request/,
   );
   assert.equal(adbCalls, 1);
+});
+
+test('generic ADB tap fails closed when the in-app action lease resolves to another package', async () => {
+  let adbCalls = 0;
+  const result = await tap(
+    { explicitPackageName: true, packageName: 'com.example.app' },
+    9,
+    10,
+    { runtimeActionId: 'tap-lease-1' },
+    {
+      bridgePost: async () => ({
+        ok: false,
+        error: 'runtime_package_mismatch',
+        expectedPackageName: 'com.example.app',
+        actualPackageName: 'com.other.app',
+      }),
+      adb: async () => { adbCalls += 1; },
+    },
+  );
+
+  assert.equal(result.ok, false);
+  assert.equal(result.error, 'runtime_package_mismatch');
+  assert.equal(result.source, 'bridge-action-lease');
+  assert.equal(adbCalls, 0);
+});
+
+test('device-level mutations are bound to the foreground surface observed by the Agent', async () => {
+  const context = { explicitPackageName: true, packageName: 'com.example.app' };
+  const expected = {
+    expectedForegroundPackageName: 'com.android.permissioncontroller',
+    expectedForegroundActivity: 'com.android.permissioncontroller.permission.ui.GrantPermissionsActivity',
+  };
+  const actual = {
+    ok: true,
+    packageName: 'com.android.permissioncontroller',
+    activity: 'com.android.permissioncontroller.permission.ui.GrantPermissionsActivity',
+    component: 'com.android.permissioncontroller/.permission.ui.GrantPermissionsActivity',
+  };
+  const adbCalls = [];
+  const dependencies = {
+    foregroundWindow: async () => actual,
+    adb: async (_ctx, args) => { adbCalls.push(args); },
+  };
+
+  const tapped = await tap(context, 10, 20, expected, dependencies);
+  const backed = await keyevent(context, 4, expected, dependencies);
+  assert.equal(tapped.ok, true);
+  assert.equal(tapped.surfaceLease.actual.packageName, 'com.android.permissioncontroller');
+  assert.equal(backed.ok, true);
+  assert.equal(adbCalls.length, 2);
+
+  const stale = await swipe(
+    context,
+    10,
+    100,
+    10,
+    20,
+    300,
+    { ...expected, expectedForegroundActivity: 'com.android.permissioncontroller.OtherActivity' },
+    dependencies,
+  );
+  assert.equal(stale.ok, false);
+  assert.equal(stale.error, 'foreground_surface_mismatch');
+  assert.equal(stale.expected.activity, 'com.android.permissioncontroller.OtherActivity');
+  assert.equal(stale.actual.activity, actual.activity);
+  assert.equal(adbCalls.length, 2);
+});
+
+test('a foreground surface lease fails closed when the probe is unavailable', async () => {
+  let adbCalls = 0;
+  const result = await keyevent(
+    { explicitPackageName: true, packageName: 'com.example.app' },
+    4,
+    { expectedForegroundPackageName: 'com.example.app' },
+    {
+      foregroundWindow: async () => ({ ok: false, error: 'foreground_probe_failed' }),
+      adb: async () => { adbCalls += 1; },
+    },
+  );
+  assert.equal(result.ok, false);
+  assert.equal(result.error, 'foreground_surface_unavailable');
+  assert.equal(adbCalls, 0);
+});
+
+test('foreground surface attribution is prioritized and cannot recover the shared ADB transport', async () => {
+  const probeContexts = [];
+  const mutationContexts = [];
+  const originalContext = {
+    adbTimeoutMs: 15_000,
+    adbTimeoutRecovery: true,
+    adbSerialPriority: 'background',
+    explicitPackageName: true,
+    packageName: 'com.example.app',
+  };
+
+  const result = await keyevent(
+    originalContext,
+    4,
+    { expectedForegroundPackageName: 'com.example.app' },
+    {
+      foregroundWindow: async (probeContext) => {
+        probeContexts.push(probeContext);
+        return { ok: true, packageName: 'com.example.app' };
+      },
+      adb: async (mutationContext) => { mutationContexts.push(mutationContext); },
+    },
+  );
+
+  assert.equal(result.ok, true);
+  assert.equal(probeContexts.length, 1);
+  assert.equal(probeContexts[0].adbTimeoutMs, 1_000);
+  assert.equal(probeContexts[0].adbTimeoutRecovery, false);
+  assert.equal(probeContexts[0].adbSerialPriority, 'normal');
+  assert.equal(mutationContexts.length, 1);
+  assert.equal(mutationContexts[0], originalContext);
+  assert.equal(mutationContexts[0].adbTimeoutRecovery, true);
+  assert.equal(mutationContexts[0].adbSerialPriority, 'background');
+});
+
+test('native input never hides a definite target rejection behind ADB success', async () => {
+  let adbCalls = 0;
+  let bridgePayload = null;
+  const result = await inputText(
+    { explicitPackageName: true, packageName: 'com.example.app' },
+    'should-not-be-written',
+    { runtimeActionId: 'input-action-1' },
+    {
+      bridgePost: async (_ctx, _path, payload) => {
+        bridgePayload = payload;
+        return { ok: false, error: 'input_target_not_found' };
+      },
+      adb: async () => { adbCalls += 1; },
+    },
+  );
+
+  assert.equal(result.ok, false);
+  assert.equal(result.error, 'input_target_not_found');
+  assert.equal(result.transport, 'bridge');
+  assert.equal(adbCalls, 0);
+  assert.equal(bridgePayload.actionId, 'input-action-1');
+  assert.equal(bridgePayload.expectedPackageName, 'com.example.app');
+});
+
+test('native input falls back only before dispatch and suppresses ambiguous duplicate input', async () => {
+  let adbCalls = 0;
+  const unavailable = new Error('bridge endpoint unavailable');
+  unavailable.aiAppBridgeRequestNotStarted = true;
+  const fallback = await inputText(
+    { explicitPackageName: true, packageName: 'com.example.app' },
+    'safe-ascii',
+    {},
+    {
+      bridgePost: async () => { throw unavailable; },
+      adb: async () => { adbCalls += 1; },
+    },
+  );
+  assert.equal(fallback.ok, true);
+  assert.equal(fallback.transport, 'adb');
+  assert.equal(adbCalls, 1);
+
+  const ambiguous = await inputText(
+    { explicitPackageName: true, packageName: 'com.example.app' },
+    'do-not-repeat',
+    {},
+    {
+      bridgePost: async () => { throw new Error('socket hang up after request'); },
+      adb: async () => { adbCalls += 1; },
+    },
+  );
+  assert.equal(ambiguous.ok, false);
+  assert.equal(ambiguous.dispatch, 'ambiguous');
+  assert.equal(adbCalls, 1);
+});
+
+test('clear app data preserves exact failure and suppresses ambiguous destructive fallback', async () => {
+  let adbCalls = 0;
+  let exactPayload = null;
+  const context = { explicitPackageName: true, packageName: 'com.example.app' };
+  const exact = await clearAppData(context, { runtimeActionId: 'clear-1', runtimeEpoch: 'run-1' }, {
+    bridgePost: async (_ctx, _path, payload) => {
+      exactPayload = payload;
+      return { ok: false, error: 'runtime_epoch_mismatch' };
+    },
+    adb: async () => { adbCalls += 1; },
+  });
+  assert.equal(exact.ok, false);
+  assert.equal(exact.error, 'runtime_epoch_mismatch');
+  assert.equal(exact.method, 'bridge-runtime');
+  assert.equal(exactPayload.expectedPackageName, 'com.example.app');
+  assert.equal(exactPayload.runtimeEpoch, 'run-1');
+  assert.equal(adbCalls, 0);
+
+  const ambiguous = await clearAppData(context, {}, {
+    bridgePost: async () => { throw new Error('socket closed after clear dispatch'); },
+    adb: async () => { adbCalls += 1; },
+  });
+  assert.equal(ambiguous.ok, false);
+  assert.equal(ambiguous.error, 'clear_app_data_ambiguous');
+  assert.equal(ambiguous.dispatch, 'ambiguous');
+  assert.equal(adbCalls, 0);
+});
+
+test('runtime action payload binds iOS mutations to bundle and runtime generation', () => {
+  assert.deepEqual(runtimeActionPayload({
+    bundleId: 'com.example.ios',
+    runtimeActionId: 'ios-action-1',
+    runtimeEpoch: 'ios-runtime-1',
+  }, { script: '1 + 1' }), {
+    script: '1 + 1',
+    actionId: 'ios-action-1',
+    expectedBundleId: 'com.example.ios',
+    runtimeEpoch: 'ios-runtime-1',
+  });
+});
+
+test('iOS WDA action fails closed when the runtime lease belongs to another bundle', async () => {
+  const provider = new IOSBridgeProvider();
+  let wdaCalls = 0;
+  provider.ensureWdaSession = async () => ({ ok: true, sessionId: 'wda-session-1' });
+  provider.registerRuntimeActionLease = async () => ({
+    ok: false,
+    error: 'runtime_bundle_mismatch',
+    expectedBundleId: 'com.example.ios',
+    actualBundleId: 'com.other.ios',
+  });
+  provider.wdaRequest = async () => {
+    wdaCalls += 1;
+    return {};
+  };
+
+  const result = await provider.wdaTap({
+    bundleId: 'com.example.ios',
+    runtimeActionId: 'ios-wda-action-1',
+    tapX: 10,
+    tapY: 20,
+  });
+  assert.equal(result.ok, false);
+  assert.equal(result.error, 'runtime_bundle_mismatch');
+  assert.equal(wdaCalls, 0);
+});
+
+test('iOS WDA only requires a reachable action lease when runtimeEpoch is explicit', async () => {
+  const provider = new IOSBridgeProvider();
+  let wdaCalls = 0;
+  provider.ensureWdaSession = async () => ({ ok: true, sessionId: 'wda-session-1' });
+  provider.registerRuntimeActionLease = async () => ({
+    ok: false,
+    error: 'runtime_action_lease_unavailable',
+  });
+  provider.wdaRequest = async () => {
+    wdaCalls += 1;
+    return { value: null };
+  };
+
+  const strict = await provider.wdaTap({
+    bundleId: 'com.example.ios',
+    runtimeActionId: 'strict-ios-action',
+    runtimeEpoch: 'ios-runtime-1',
+    tapX: 1,
+    tapY: 2,
+  });
+  assert.equal(strict.ok, false);
+  assert.equal(strict.error, 'runtime_action_lease_unavailable');
+  assert.equal(wdaCalls, 0);
+
+  const compatible = await provider.wdaTap({
+    bundleId: 'com.example.blackbox',
+    runtimeActionId: 'blackbox-action',
+    tapX: 3,
+    tapY: 4,
+  });
+  assert.equal(compatible.ok, true);
+  assert.equal(compatible.actionLease.error, 'runtime_action_lease_unavailable');
+  assert.equal(wdaCalls, 1);
 });
 
 function readLineJsonMessages(buffer) {
@@ -452,6 +840,18 @@ async function waitUntilTest(predicate, timeoutMs = 3000, intervalMs = 50) {
   throw lastError || new Error('waitUntilTest timed out');
 }
 
+function processIsAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    if (error?.code === 'ESRCH') return false;
+    if (error?.code === 'EPERM') return true;
+    throw error;
+  }
+}
+
 test('--help prints usage without probing adb', () => {
   const output = execFileSync(process.execPath, [cliPath, '--help'], {
     encoding: 'utf8',
@@ -480,13 +880,11 @@ test('help command prints usage without probing adb', () => {
   assert.equal(output, `${helpText}\n`);
 });
 
-test('MCP compact surface negotiates protocol and exposes a small capability index', async () => {
+test('MCP canonical surface negotiates protocol and exposes a small capability index', async () => {
   const responses = await mcpRequestSequence([
     { jsonrpc: '2.0', id: 2, method: 'ping' },
     { jsonrpc: '2.0', id: 3, method: 'tools/list', params: {} },
-  ], {
-    env: { AI_APP_BRIDGE_MCP_SURFACE: '' },
-  });
+  ]);
 
   assert.equal(responses.get(1).result.protocolVersion, '2025-06-18');
   assert.match(responses.get(1).result.instructions, /capabilities/);
@@ -496,13 +894,30 @@ test('MCP compact surface negotiates protocol and exposes a small capability ind
   assert.doesNotMatch(JSON.stringify(tools), /oneOf/);
 });
 
+test('MCP run schema declares top-level page-summary capture controls', async () => {
+  const responses = await mcpRequestSequence([
+    { jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} },
+  ]);
+  const runSchema = responses.get(2).result.tools.find((tool) => tool.name === 'run').inputSchema;
+
+  assert.deepEqual(runSchema.properties.captureMode.enum, ['fast', 'full', 'decision', 'audit']);
+  assert.equal(runSchema.properties.strictCoherence.type, 'boolean');
+  for (const field of [
+    'fastCaptureDeadlineMs',
+    'maxCoreElements',
+    'maxContentBlocks',
+    'maxTextCharacters',
+    'maxTextBlockCharacters',
+  ]) {
+    assert.equal(runSchema.properties[field].type, 'number', `run schema must declare numeric ${field}`);
+  }
+});
+
 test('MCP accepts single-line JSON and responds with single-line JSON', async () => {
   const { responses, sawFramedOutput } = await lineJsonMcpRequestSequence([
     { jsonrpc: '2.0', id: 2, method: 'ping' },
     { jsonrpc: '2.0', id: 3, method: 'tools/list', params: {} },
-  ], {
-    env: { AI_APP_BRIDGE_MCP_SURFACE: '' },
-  });
+  ]);
 
   assert.equal(responses.get(1).result.protocolVersion, '2025-06-18');
   assert.deepEqual(responses.get(2).result, {});
@@ -510,12 +925,12 @@ test('MCP accepts single-line JSON and responds with single-line JSON', async ()
   assert.equal(sawFramedOutput, false);
 });
 
-test('MCP EOF drains observation timers and closes the fact cache', async () => {
+test('MCP EOF drains observation timers and closes the FactStore', async () => {
   const cacheDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-app-bridge-mcp-shutdown-'));
   const client = createLineJsonMcpClient({
     env: {
-      AI_APP_BRIDGE_FACT_CACHE_PATH: path.join(cacheDir, 'facts.sqlite'),
-      AI_APP_BRIDGE_FACT_CACHE_PROFILE: '64mb',
+      AI_APP_BRIDGE_FACT_STORE_PATH: cacheDir,
+      AI_APP_BRIDGE_FACT_STORE_PROFILE: '64mb',
     },
   });
   try {
@@ -554,21 +969,99 @@ test('MCP EOF drains observation timers and closes the fact cache', async () => 
   }
 });
 
-test('MCP full surface remains available for legacy direct tools without oneOf schemas', async () => {
-  const responses = await mcpRequestSequence([
-    { jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} },
-  ], {
-    env: { AI_APP_BRIDGE_MCP_SURFACE: 'full' },
-    protocolVersion: '2024-11-05',
+test('MCP default shutdown grace covers bounded UiAutomator2 cleanup and stays capped', () => {
+  assert.equal(boundedShutdownGraceMs(undefined), 3_000);
+  assert.equal(boundedShutdownGraceMs('0'), 3_000);
+  assert.equal(boundedShutdownGraceMs('10'), 50);
+  assert.equal(boundedShutdownGraceMs('60000'), 5_000);
+});
+
+test('MCP SIGTERM aborts an active ADB request and exits within its shutdown deadline', async (t) => {
+  if (process.platform === 'win32') {
+    t.skip('the deterministic hanging ADB fixture in this regression is POSIX-only');
+    return;
+  }
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-app-bridge-mcp-sigterm-'));
+  const adbPath = path.join(directory, 'adb');
+  const adbPidPath = path.join(directory, 'adb.pid');
+  const factStorePath = path.join(directory, 'facts');
+  fs.writeFileSync(adbPath, [
+    '#!/usr/bin/env node',
+    "const fs = require('node:fs');",
+    "fs.writeFileSync(process.env.AI_APP_BRIDGE_TEST_ADB_PID_PATH, String(process.pid));",
+    "process.on('SIGTERM', () => {});",
+    'setInterval(() => {}, 1000);',
+    '',
+  ].join('\n'));
+  fs.chmodSync(adbPath, 0o755);
+
+  const client = createLineJsonMcpClient({
+    env: {
+      ADB: adbPath,
+      AI_APP_BRIDGE_ADB_TIMEOUT_MS: '60000',
+      AI_APP_BRIDGE_FACT_STORE_PATH: factStorePath,
+      AI_APP_BRIDGE_FACT_STORE_PROFILE: '64mb',
+      AI_APP_BRIDGE_MCP_SHUTDOWN_GRACE_MS: '500',
+      AI_APP_BRIDGE_TEST_ADB_PID_PATH: adbPidPath,
+    },
+  });
+  t.after(async () => {
+    let adbPid = null;
+    try {
+      adbPid = Number(fs.readFileSync(adbPidPath, 'utf8'));
+    } catch (_) {
+      // The fixture may fail before the fake ADB process starts.
+    }
+    if (processIsAlive(adbPid)) {
+      try { process.kill(adbPid, 'SIGKILL'); } catch (_) {}
+    }
+    if (client.child.exitCode === null && client.child.signalCode === null) {
+      client.child.kill('SIGKILL');
+      await new Promise((resolve) => client.child.once('close', resolve));
+    }
+    fs.rmSync(directory, { recursive: true, force: true });
   });
 
-  assert.equal(responses.get(1).result.protocolVersion, '2024-11-05');
-  const tools = responses.get(2).result.tools;
-  const names = tools.map((tool) => tool.name);
-  assert(names.includes('status'));
-  assert(names.includes('install_apk'));
-  assert(names.includes('launch_activity'));
-  assert.doesNotMatch(JSON.stringify(tools.find((tool) => tool.name === 'launch_activity')), /oneOf/);
+  const initialized = await client.request('initialize', {
+    protocolVersion: '2025-06-18',
+    capabilities: {},
+    clientInfo: { name: 'sigterm-test-client', version: '0' },
+  });
+  assert.equal(initialized.result.protocolVersion, '2025-06-18');
+  client.notify('notifications/initialized');
+  client.child.stdin.write(encodeLineJsonMessage({
+    jsonrpc: '2.0',
+    id: 2,
+    method: 'tools/call',
+    params: {
+      name: 'run',
+      arguments: {
+        command: 'keyboard-state',
+        serial: 'sigterm-test-device',
+        adb: adbPath,
+        observer: 'off',
+        arguments: { adbTimeoutMs: 60_000 },
+      },
+    },
+  }));
+
+  // Full-suite parallelism can delay booting this Node-based fake ADB. The
+  // shutdown deadline assertions below remain unchanged once it is active.
+  await waitUntilTest(() => fs.existsSync(adbPidPath), 8_000);
+  const adbPid = Number(fs.readFileSync(adbPidPath, 'utf8'));
+  assert.equal(processIsAlive(adbPid), true, 'the fake ADB process must be active before SIGTERM');
+
+  const closed = new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('MCP did not exit within the SIGTERM shutdown deadline')), 1_500);
+    client.child.once('close', (code, signal) => {
+      clearTimeout(timer);
+      resolve({ code, signal });
+    });
+  });
+  client.child.kill('SIGTERM');
+  assert.deepEqual(await closed, { code: 0, signal: null });
+  await waitUntilTest(() => !processIsAlive(adbPid), 1_000, 20);
+  assert.equal(processIsAlive(adbPid), false, 'SIGTERM shutdown must not leave the active ADB child alive');
 });
 
 test('MCP exposes device-wide log collection only as an explicit additive opt-in', async () => {
@@ -579,12 +1072,6 @@ test('MCP exposes device-wide log collection only as an explicit additive opt-in
   assert.deepEqual(compactRun.inputSchema.properties.deviceLogScope.enum, ['device']);
   assert.equal(compactRun.inputSchema.properties.deviceLogBuffers.type, 'array');
 
-  const fullResponses = await mcpRequestSequence([
-    { jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} },
-  ], { env: { AI_APP_BRIDGE_MCP_SURFACE: 'full' } });
-  const tap = fullResponses.get(2).result.tools.find((tool) => tool.name === 'tap');
-  assert.deepEqual(tap.inputSchema.properties.deviceLogScope.enum, ['device']);
-  assert.equal(tap.inputSchema.properties.deviceLogBuffers.items.type, 'string');
 });
 
 test('MCP capabilities advertise install, freeze/thaw, data clear, and app control while target commands reject sample fallback', async () => {
@@ -593,7 +1080,6 @@ test('MCP capabilities advertise install, freeze/thaw, data clear, and app contr
     { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'run', arguments: { command: 'status' } } },
     { jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'status', arguments: {} } },
     { jsonrpc: '2.0', id: 5, method: 'tools/call', params: { name: 'run', arguments: { command: 'clear-app-data' } } },
-    { jsonrpc: '2.0', id: 6, method: 'tools/call', params: { name: 'clear_app_data', arguments: {} } },
     { jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name: 'run', arguments: { command: 'freeze-app' } } },
   ]);
 
@@ -607,13 +1093,41 @@ test('MCP capabilities advertise install, freeze/thaw, data clear, and app contr
   assert.match(responses.get(3).result.content[0].text, /packageName or explicit port is required/);
   assert.doesNotMatch(responses.get(3).result.content[0].text, /sample/);
   assert.equal(responses.get(4).result.isError, true);
-  assert.match(responses.get(4).result.content[0].text, /packageName or explicit port is required/);
+  assert.match(responses.get(4).result.content[0].text, /unknown_tool/);
   assert.equal(responses.get(5).result.isError, true);
   assert.match(responses.get(5).result.content[0].text, /packageName is required/);
-  assert.equal(responses.get(6).result.isError, true);
-  assert.match(responses.get(6).result.content[0].text, /packageName is required/);
   assert.equal(responses.get(7).result.isError, true);
   assert.match(responses.get(7).result.content[0].text, /packageName is required/);
+});
+
+test('MCP exposes page-summary separately from raw tree commands', async () => {
+  const responses = await mcpRequestSequence([
+    { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'capabilities', arguments: { domain: 'core', includeOptions: true } } },
+  ]);
+  const core = JSON.parse(responses.get(2).result.content[0].text).domains.core;
+  const pageSummary = core.find((item) => item.command === 'page-summary');
+  const tree = core.find((item) => item.command === 'tree');
+  const uiaTree = core.find((item) => item.command === 'uia-tree');
+
+  assert(pageSummary);
+  assert.match(pageSummary.summary, /short|bounded|compact/i);
+  assert.equal(tree.options.includes('compact'), false);
+  assert.equal(uiaTree.options.includes('compact'), false);
+  assert.equal(uiaTree.options.includes('textFilter'), false);
+});
+
+test('MCP advertises page-summary element keys as the Flutter text-tap disambiguation seam', async () => {
+  const responses = await mcpRequestSequence([
+    { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'capabilities', arguments: { command: 'tap-flutter-text' } } },
+  ]);
+  const capability = JSON.parse(responses.get(2).result.content[0].text);
+
+  assert.equal(capability.ok, true);
+  assert.equal(capability.command, 'tap-flutter-text');
+  assert(capability.options.includes('targetText'));
+  assert(capability.options.includes('elementKey'));
+  assert(capability.options.includes('occurrence'));
+  assert.match(capability.summary, /coreElements\.key/);
 });
 
 test('MCP web provider accepts SDK session captures and commands', async () => {
@@ -674,6 +1188,20 @@ test('MCP web provider accepts SDK session captures and commands', async () => {
         }));
         return;
       }
+      if (message.command?.name === 'click') {
+        socket.send(JSON.stringify({
+          type: 'commandResult',
+          commandId: message.commandId,
+          ok: false,
+          result: {
+            ok: false,
+            error: 'ambiguous_target',
+            candidateCount: 2,
+            activeSurface: { id: 'dialog:help', kind: 'dialog' },
+          },
+        }));
+        return;
+      }
       socket.send(JSON.stringify({
         type: 'commandResult',
         commandId: message.commandId,
@@ -730,6 +1258,7 @@ test('MCP web provider accepts SDK session captures and commands', async () => {
       arguments: {
         command: 'batch',
         arguments: {
+          verification: 'dispatch',
           defaults: { sessionId: 'web-test-session' },
           steps: [
             { id: 'status', command: 'web-status' },
@@ -744,8 +1273,22 @@ test('MCP web provider accepts SDK session captures and commands', async () => {
         },
       },
     }, 12000);
-    const batchPayload = JSON.parse(batch.result.content[0].text);
+    const batchStart = JSON.parse(batch.result.content[0].text);
     assert.equal(batch.result.isError, false);
+    assert.equal(batchStart.terminal, false);
+    let batchStatus;
+    await waitUntilTest(async () => {
+      const response = await client.request('tools/call', {
+        name: 'run',
+        arguments: {
+          command: 'execution',
+          arguments: { operation: 'status', operationId: batchStart.operationId },
+        },
+      });
+      batchStatus = JSON.parse(response.result.content[0].text);
+      return batchStatus.terminal;
+    });
+    const batchPayload = batchStatus.result;
     assert.equal(batchPayload.ok, true);
     assert.equal(batchPayload.passed, 7);
     assert.deepEqual(batchPayload.steps.map((step) => step.status), [
@@ -763,6 +1306,19 @@ test('MCP web provider accepts SDK session captures and commands', async () => {
       arguments: { command: 'web-state', arguments: { sessionId: 'web-test-session' } },
     })).result.content[0].text);
     assert.equal(state.values['cart.count'], 2);
+
+    const ambiguous = await client.request('tools/call', {
+      name: 'run',
+      arguments: {
+        command: 'web-click',
+        arguments: { sessionId: 'web-test-session', targetText: 'Continue' },
+      },
+    });
+    const ambiguousPayload = JSON.parse(ambiguous.result.content[0].text);
+    assert.equal(ambiguous.result.isError, true);
+    assert.equal(ambiguousPayload.result.error, 'ambiguous_target');
+    assert.equal(ambiguousPayload.result.candidateCount, 2);
+    assert.equal(ambiguousPayload.result.activeSurface.id, 'dialog:help');
   } finally {
     if (socket) socket.close();
     client.close();
@@ -776,12 +1332,76 @@ test('MCP capabilities advertise batch as a run command without adding another c
   ]);
 
   assert.deepEqual(responses.get(2).result.tools.map((tool) => tool.name), ['capabilities', 'run']);
+  const runSchema = responses.get(2).result.tools.find((tool) => tool.name === 'run').inputSchema;
+  for (const field of [
+    'operationId', 'executionMode', 'operation', 'afterSequence', 'decisionId',
+    'choiceId', 'decision', 'reason', 'payload', 'resumeToken', 'continuation',
+  ]) {
+    assert.ok(runSchema.properties[field], `run schema must declare top-level ${field}`);
+  }
   const batchCapability = JSON.parse(responses.get(3).result.content[0].text);
   assert.equal(batchCapability.ok, true);
   assert.equal(batchCapability.command, 'batch');
   assert.equal(batchCapability.domain, undefined);
   assert.match(JSON.stringify(batchCapability.options), /steps/);
   assert.match(JSON.stringify(batchCapability.options), /stopOnError/);
+  assert.match(JSON.stringify(batchCapability.options), /executionMode/);
+});
+
+test('MCP managed batch returns immediately and execution control reads durable step progress', async () => {
+  const cacheDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-app-bridge-managed-batch-'));
+  const client = createLineJsonMcpClient({
+    env: {
+      AI_APP_BRIDGE_FACT_STORE_PATH: cacheDir,
+      AI_APP_BRIDGE_FACT_STORE_PROFILE: '64mb',
+    },
+  });
+  try {
+    await client.request('initialize', {
+      protocolVersion: '2025-06-18',
+      capabilities: {},
+      clientInfo: { name: 'managed-batch-test', version: '0' },
+    });
+    client.notify('notifications/initialized');
+
+    const start = await client.request('tools/call', {
+      name: 'run',
+      arguments: {
+        command: 'batch',
+        arguments: {
+          operationId: 'managed-batch-e2e',
+          executionMode: 'managed',
+          version: 1,
+          verification: 'dispatch',
+          steps: [{ id: 'provider', command: 'web-provider-status' }],
+        },
+      },
+    });
+    const started = JSON.parse(start.result.content[0].text);
+    assert.equal(start.result.isError, false);
+    assert.equal(started.operationId, 'managed-batch-e2e');
+    assert.equal(started.state, 'running');
+
+    let terminal;
+    await waitUntilTest(async () => {
+      const response = await client.request('tools/call', {
+        name: 'run',
+        arguments: {
+          command: 'execution',
+          arguments: { operation: 'status', operationId: 'managed-batch-e2e' },
+        },
+      });
+      terminal = JSON.parse(response.result.content[0].text);
+      return terminal.terminal;
+    });
+    assert.equal(terminal.state, 'completed');
+    assert.equal(terminal.result.ok, true);
+    assert(terminal.events.some((event) => event.type === 'script.step.started'));
+    assert(terminal.events.some((event) => event.type === 'script.step.completed'));
+  } finally {
+    client.close();
+    fs.rmSync(cacheDir, { recursive: true, force: true });
+  }
 });
 
 test('MCP capabilities advertise iOS full-control commands through compact run', async () => {
@@ -803,38 +1423,65 @@ test('MCP capabilities advertise iOS full-control commands through compact run',
   assert.deepEqual(iosTap.options, ['bundleId', 'wdaUrl', 'wdaSessionId', 'tapX', 'tapY']);
 });
 
-test('MCP run dispatches batch through command arguments', async () => {
-  const responses = await mcpRequestSequence([
-    {
-      jsonrpc: '2.0',
-      id: 2,
-      method: 'tools/call',
-      params: {
-        name: 'run',
+test('MCP run always dispatches batch as an observable operation', async (t) => {
+  const cacheDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-app-bridge-observable-batch-'));
+  t.after(() => fs.rmSync(cacheDir, { recursive: true, force: true }));
+  const client = createLineJsonMcpClient({
+    env: {
+      AI_APP_BRIDGE_FACT_STORE_PATH: cacheDir,
+      AI_APP_BRIDGE_FACT_STORE_PROFILE: '64mb',
+    },
+  });
+  try {
+    await client.request('initialize', {
+      protocolVersion: '2025-06-18',
+      capabilities: {},
+      clientInfo: { name: 'observable-batch-test', version: '0' },
+    });
+    client.notify('notifications/initialized');
+    const start = await client.request('tools/call', {
+      name: 'run',
+      arguments: {
+        command: 'batch',
         arguments: {
-          command: 'batch',
-          arguments: {
-            steps: [
-              { id: 'same', command: 'status', arguments: { port: 18080 } },
-              { id: 'same', command: 'logs', arguments: { port: 18080 } },
-            ],
-          },
+          operationId: 'invalid-observable-batch',
+          steps: [
+            { id: 'same', command: 'status', arguments: { port: 18080 } },
+            { id: 'same', command: 'logs', arguments: { port: 18080 } },
+          ],
         },
       },
-    },
-  ]);
+    });
+    const started = JSON.parse(start.result.content[0].text);
+    assert.equal(start.result.isError, false);
+    assert.equal(started.operationId, 'invalid-observable-batch');
+    assert.equal(started.executionMode, 'managed');
 
-  const payload = JSON.parse(responses.get(2).result.content[0].text);
-  assert.equal(responses.get(2).result.isError, true);
-  assert.equal(payload.ok, false);
-  assert.equal(payload.error, 'duplicate_batch_step_id');
-  assert.equal(payload.stepId, 'same');
+    let terminal;
+    await waitUntilTest(async () => {
+      const response = await client.request('tools/call', {
+        name: 'run',
+        arguments: {
+          command: 'execution',
+          arguments: { operation: 'status', operationId: 'invalid-observable-batch' },
+        },
+      });
+      terminal = JSON.parse(response.result.content[0].text);
+      return terminal.terminal;
+    });
+    assert.equal(terminal.state, 'failed');
+    assert.equal(terminal.result.error, 'duplicate_batch_step_id');
+    assert.equal(terminal.result.stepId, 'same');
+  } finally {
+    client.close();
+  }
 });
 
 test('MCP batch runs steps serially with stable step ids and skips after failure', async () => {
   const calls = [];
-  const result = await runBatch({
+  const result = await executeScriptPlan({
     batchId: 'batch-test',
+    verification: 'dispatch',
     defaults: { serial: 'device-1', packageName: 'com.example.app' },
     steps: [
       { id: 'launch', command: 'launch-app' },
@@ -864,6 +1511,9 @@ test('MCP batch runs steps serially with stable step ids and skips after failure
   assert.equal(payload.skipped, 1);
   assert.deepEqual(payload.steps.map((step) => step.id), ['launch', 'tap', 'screenshot']);
   assert.deepEqual(payload.steps.map((step) => step.status), ['passed', 'failed', 'skipped']);
+  assert.equal(payload.version, 1);
+  assert.equal(payload.steps[0].required, true);
+  assert.equal(payload.steps[0].attemptCount, 1);
   assert.deepEqual(calls.map((call) => call.command), ['launch-app', 'tap-text']);
   assert.equal(calls[0].args.serial, 'device-1');
   assert.equal(calls[1].args.packageName, 'com.example.app');
@@ -871,7 +1521,8 @@ test('MCP batch runs steps serially with stable step ids and skips after failure
 });
 
 test('MCP batch can continue after failure when stopOnError is false', async () => {
-  const result = await runBatch({
+  const result = await executeScriptPlan({
+    verification: 'dispatch',
     defaults: { port: 18080 },
     stopOnError: false,
     steps: [
@@ -891,8 +1542,112 @@ test('MCP batch can continue after failure when stopOnError is false', async () 
   assert.deepEqual(payload.steps.map((step) => step.id), ['step_1', 'step_2']);
 });
 
+test('MCP batch stops dependent steps when effect feedback is inconclusive', async () => {
+  const result = await executeScriptPlan({
+    verification: 'effect',
+    defaults: { port: 18080 },
+    steps: [
+      { id: 'uncertain-tap', command: 'tap' },
+      { id: 'follow-up-tree', command: 'tree' },
+    ],
+  }, async (command) => ({
+    content: [{
+      type: 'text',
+      text: JSON.stringify(command === 'tap'
+        ? { ok: true, _feedback: { status: 'inconclusive' } }
+        : { ok: true, _feedback: { status: 'completed' } }),
+    }],
+    isError: false,
+  }));
+
+  const payload = JSON.parse(result.content[0].text);
+  assert.equal(result.isError, true);
+  assert.equal(payload.ok, false);
+  assert.equal(payload.passed, 0);
+  assert.equal(payload.failed, 0);
+  assert.equal(payload.inconclusive, 1);
+  assert.equal(payload.skipped, 1);
+  assert.deepEqual(payload.steps.map((step) => step.status), ['inconclusive', 'skipped']);
+  assert.deepEqual(payload.steps[0].verdict.layers, {
+    dispatch: { status: 'completed', transport: null },
+    effect: { status: 'inconclusive' },
+    goal: { status: 'not_evaluated' },
+  });
+});
+
+test('MCP batch verification=dispatch evaluates only the dispatch layer', async () => {
+  const result = await executeScriptPlan({
+    verification: 'dispatch',
+    defaults: { port: 18080 },
+    steps: [
+      { id: 'uncertain-tap', command: 'tap' },
+      { id: 'follow-up-tree', command: 'tree' },
+    ],
+  }, async (command) => ({
+    content: [{
+      type: 'text',
+      text: JSON.stringify(command === 'tap'
+        ? { ok: true, _feedback: { status: 'inconclusive' } }
+        : { ok: true, _feedback: { status: 'completed' } }),
+    }],
+    isError: false,
+  }));
+
+  const payload = JSON.parse(result.content[0].text);
+  assert.equal(payload.ok, true);
+  assert.equal(payload.passed, 2);
+  assert.equal(payload.inconclusive, 0);
+  assert.deepEqual(payload.steps.map((step) => step.status), ['passed', 'passed']);
+  assert.equal(payload.steps[0].verdict.mode, 'dispatch');
+  assert.equal(payload.steps[0].verdict.layers.effect.status, 'inconclusive');
+});
+
+test('MCP Script applies top-level effect verification only to mutations while preserving explicit step overrides', async () => {
+  const calls = [];
+  const result = await executeScriptPlan({
+    verification: 'effect',
+    stopOnError: false,
+    steps: [
+      { id: 'read-default', command: 'status' },
+      { id: 'mutate-default', command: 'tap' },
+      { id: 'read-explicit-effect', command: 'status', arguments: { verification: 'effect' } },
+      { id: 'mutate-explicit-dispatch', command: 'tap', arguments: { verification: 'dispatch' } },
+    ],
+  }, async (command, args) => {
+    calls.push({ command, verification: args.verification });
+    return {
+      content: [{
+        type: 'text',
+        text: JSON.stringify({ ok: true, _feedback: { status: 'inconclusive' } }),
+      }],
+      isError: false,
+    };
+  });
+
+  const payload = JSON.parse(result.content[0].text);
+  assert.equal(payload.verification, 'effect');
+  assert.deepEqual(payload.steps.map((step) => step.verdict.mode), [
+    'dispatch',
+    'effect',
+    'effect',
+    'dispatch',
+  ]);
+  assert.deepEqual(payload.steps.map((step) => step.status), [
+    'passed',
+    'inconclusive',
+    'inconclusive',
+    'passed',
+  ]);
+  assert.deepEqual(calls.map((call) => call.verification), [
+    'dispatch',
+    'effect',
+    'effect',
+    'dispatch',
+  ]);
+});
+
 test('MCP batch rejects duplicate step ids before execution', async () => {
-  const result = await runBatch({
+  const result = await executeScriptPlan({
     steps: [
       { id: 'same', command: 'status', port: 18080 },
       { id: 'same', command: 'logs', port: 18080 },
@@ -908,103 +1663,198 @@ test('MCP batch rejects duplicate step ids before execution', async () => {
   assert.equal(payload.stepId, 'same');
 });
 
-test('MCP run forwards advertised compact options to the CLI argument list', () => {
-  const args = buildBridgeCliArgs('flutter-action', {
-    packageName: 'com.example.app',
-    payload: '{"action":"openHarness"}',
-    textFilter: 'Runtime',
-    resourceIdFilter: 'button',
-    classFilter: 'TextView',
-    visibleOnly: true,
-    maxNodes: 10,
-    maxDepth: 4,
-    delta: 123,
-    maxSwipes: 3,
-    requireText: 'Ready',
-    absentText: 'Loading',
-    requireActivity: '.MainActivity',
-    skipFlutterLaunch: true,
+test('MCP canonical Script runs an optional probe and only enters its fallback branch', async () => {
+  const calls = [];
+  const result = await executeScriptPlan({
+    version: 1,
+    verification: 'dispatch',
+    defaults: { port: 18080 },
+    steps: [
+      { id: 'probe', command: 'wait-text', required: false },
+      { id: 'fallback', command: 'tap-text', when: { step: 'probe', status: 'failed' } },
+      { id: 'verify', command: 'wait-text', when: { step: 'fallback', status: 'passed' } },
+    ],
+  }, async (command) => {
+    calls.push(command);
+    const ok = calls.length !== 1;
+    return {
+      content: [{ type: 'text', text: JSON.stringify({ ok, error: ok ? undefined : 'text_not_found' }) }],
+      isError: false,
+    };
   });
 
-  assert.deepEqual(args.slice(0, 2), [cliPath, 'flutter-action']);
-  for (const [flag, value] of [
-    ['--package-name', 'com.example.app'],
-    ['--payload', '{"action":"openHarness"}'],
-    ['--text-filter', 'Runtime'],
-    ['--resource-id-filter', 'button'],
-    ['--class-filter', 'TextView'],
-    ['--visible-only', 'true'],
-    ['--max-nodes', '10'],
-    ['--max-depth', '4'],
-    ['--delta', '123'],
-    ['--max-swipes', '3'],
-    ['--require-text', 'Ready'],
-    ['--absent-text', 'Loading'],
-    ['--require-activity', '.MainActivity'],
-    ['--skip-flutter-launch', 'true'],
-  ]) {
-    const index = args.indexOf(flag);
-    assert.notEqual(index, -1, `${flag} is forwarded`);
-    assert.equal(args[index + 1], value);
-  }
+  const payload = JSON.parse(result.content[0].text);
+  assert.equal(result.isError, false);
+  assert.equal(payload.ok, true);
+  assert.equal(payload.version, 1);
+  assert.equal(payload.requiredFailed, 0);
+  assert.equal(payload.optionalFailed, 1);
+  assert.deepEqual(calls, ['wait-text', 'tap-text', 'wait-text']);
+  assert.deepEqual(payload.steps.map((step) => step.status), ['failed', 'passed', 'passed']);
 });
 
-test('MCP run forwards freeze/thaw commands and explicit pid to the CLI argument list', () => {
-  const freezeArgs = buildBridgeCliArgs('freeze-app', {
-    packageName: 'com.example.app',
-    serial: 'device-1',
-    pid: '1234',
+test('MCP canonical Script retries a read with distinct request ids', async () => {
+  const requestIds = [];
+  const result = await executeScriptPlan({
+    version: 1,
+    verification: 'dispatch',
+    defaults: { port: 18080, requestId: 'recipe-root' },
+    steps: [{
+      id: 'wait',
+      command: 'wait-text',
+      retry: { maxAttempts: 2, on: ['failed'] },
+    }],
+  }, async (_command, args) => {
+    requestIds.push(args.requestId);
+    const ok = requestIds.length === 2;
+    return {
+      content: [{ type: 'text', text: JSON.stringify({ ok, error: ok ? undefined : 'text_not_found' }) }],
+      isError: false,
+    };
   });
-  assert.deepEqual(freezeArgs.slice(0, 2), [cliPath, 'freeze-app']);
-  assert.equal(freezeArgs[freezeArgs.indexOf('--package-name') + 1], 'com.example.app');
-  assert.equal(freezeArgs[freezeArgs.indexOf('--serial') + 1], 'device-1');
-  assert.equal(freezeArgs[freezeArgs.indexOf('--pid') + 1], '1234');
 
-  const thawArgs = buildBridgeCliArgs('thaw-app', { packageName: 'com.example.app' });
-  assert.deepEqual(thawArgs.slice(0, 2), [cliPath, 'thaw-app']);
+  const payload = JSON.parse(result.content[0].text);
+  assert.equal(payload.ok, true);
+  assert.equal(new Set(requestIds).size, 2);
+  assert.equal(payload.steps[0].attemptCount, 2);
+  assert.deepEqual(payload.steps[0].attempts.map((attempt) => attempt.status), ['failed', 'passed']);
 });
 
-test('MCP run forwards iOS command arguments to the CLI argument list', () => {
-  const args = buildBridgeCliArgs('ios-setup', {
-    deviceId: 'device-1',
-    bundleId: 'com.example.ios',
-    appPath: '/tmp/App.app',
-    iosHost: 'fd00::1',
-    iosPort: 18091,
-    runtimeUrl: 'http://127.0.0.1:18091',
-    wdaUrl: 'http://127.0.0.1:8100',
-    wdaSessionId: 'wda-session',
-    wdaProjectPath: '/tmp/WebDriverAgent.xcodeproj',
-    wdaBundleId: 'io.example.wda',
-    accessibilityId: 'sample_text_field',
-    elementId: 'element-1',
-    clearFirst: true,
-    teamId: 'TEAM123456',
-    startWda: true,
+test('MCP canonical Script requires explicit safe redispatch for mutation retries', async () => {
+  let calls = 0;
+  const guarded = await executeScriptPlan({
+    version: 1,
+    steps: [{ id: 'tap', command: 'tap', retry: { maxAttempts: 2 } }],
+  }, async () => { calls += 1; });
+  const guardedPayload = JSON.parse(guarded.content[0].text);
+  assert.equal(guarded.isError, true);
+  assert.equal(guardedPayload.error, 'mutation_retry_requires_allow_redispatch');
+  assert.equal(calls, 0);
+
+  const unsafe = await executeScriptPlan({
+    version: 1,
+    steps: [{
+      id: 'tap',
+      command: 'tap',
+      retry: { maxAttempts: 2, on: ['ambiguous'], allowRedispatch: true },
+    }],
+  }, async () => { calls += 1; });
+  const unsafePayload = JSON.parse(unsafe.content[0].text);
+  assert.equal(unsafePayload.error, 'unsafe_mutation_retry_status');
+  assert.equal(calls, 0);
+});
+
+test('MCP canonical Script requires a stable request id for mutation retries', async () => {
+  let calls = 0;
+  const result = await executeScriptPlan({
+    version: 1,
+    steps: [{
+      id: 'tap',
+      command: 'tap',
+      retry: { maxAttempts: 2, on: ['failed'], allowRedispatch: true },
+    }],
+  }, async () => { calls += 1; });
+
+  const payload = JSON.parse(result.content[0].text);
+  assert.equal(result.isError, true);
+  assert.equal(payload.error, 'mutation_retry_requires_request_id');
+  assert.equal(calls, 0);
+});
+
+test('MCP batch never redispatches an ambiguous mutation as an ordinary failure', async () => {
+  let calls = 0;
+  const result = await executeScriptPlan({
+    version: 1,
+    verification: 'dispatch',
+    defaults: { port: 18080, requestId: 'ambiguous-root' },
+    steps: [{
+      id: 'tap',
+      command: 'tap',
+      retry: { maxAttempts: 2, on: ['failed'], allowRedispatch: true },
+    }],
+  }, async () => {
+    calls += 1;
+    return {
+      content: [{
+        type: 'text',
+        text: JSON.stringify({
+          ok: false,
+          error: 'request_ambiguous',
+          _feedback: { status: 'ambiguous', dispatch: { durable: true } },
+        }),
+      }],
+      isError: true,
+    };
   });
 
-  assert.deepEqual(args.slice(0, 2), [cliPath, 'ios-setup']);
-  for (const [flag, value] of [
-    ['--device-id', 'device-1'],
-    ['--bundle-id', 'com.example.ios'],
-    ['--app-path', '/tmp/App.app'],
-    ['--ios-host', 'fd00::1'],
-    ['--ios-port', '18091'],
-    ['--runtime-url', 'http://127.0.0.1:18091'],
-    ['--wda-url', 'http://127.0.0.1:8100'],
-    ['--wda-session-id', 'wda-session'],
-    ['--wda-project-path', '/tmp/WebDriverAgent.xcodeproj'],
-    ['--wda-bundle-id', 'io.example.wda'],
-    ['--accessibility-id', 'sample_text_field'],
-    ['--element-id', 'element-1'],
-    ['--clear-first', 'true'],
-    ['--team-id', 'TEAM123456'],
-    ['--start-wda', 'true'],
-  ]) {
-    const index = args.indexOf(flag);
-    assert.notEqual(index, -1, `${flag} is forwarded`);
-    assert.equal(args[index + 1], value);
-  }
+  const payload = JSON.parse(result.content[0].text);
+  assert.equal(result.isError, true);
+  assert.equal(payload.ok, false);
+  assert.equal(payload.ambiguous, 1);
+  assert.equal(payload.steps[0].status, 'ambiguous');
+  assert.equal(calls, 1);
+});
+
+test('MCP batch suppresses mutation retry without durable ledger feedback', async () => {
+  let calls = 0;
+  const result = await executeScriptPlan({
+    version: 1,
+    verification: 'dispatch',
+    defaults: { port: 18080, requestId: 'non-durable-root' },
+    steps: [{
+      id: 'tap',
+      command: 'tap',
+      retry: { maxAttempts: 2, on: ['failed'], allowRedispatch: true },
+    }],
+  }, async () => {
+    calls += 1;
+    return {
+      content: [{ type: 'text', text: JSON.stringify({ ok: false, error: 'tap_failed' }) }],
+      isError: true,
+    };
+  });
+
+  const payload = JSON.parse(result.content[0].text);
+  assert.equal(calls, 1);
+  assert.equal(payload.steps[0].retrySuppressed, 'durable_execution_ledger_required');
+});
+
+test('MCP batch retries a definitively failed mutation only with durable ledger feedback', async () => {
+  const requestIds = [];
+  const result = await executeScriptPlan({
+    version: 1,
+    verification: 'dispatch',
+    defaults: { port: 18080, requestId: 'durable-root' },
+    steps: [{
+      id: 'tap',
+      command: 'tap',
+      retry: { maxAttempts: 2, on: ['failed'], allowRedispatch: true },
+    }],
+  }, async (_command, args) => {
+    requestIds.push(args.requestId);
+    const ok = requestIds.length === 2;
+    return {
+      content: [{
+        type: 'text',
+        text: JSON.stringify({
+          ok,
+          ...(ok ? {} : { error: 'definitive_rejection' }),
+          _feedback: {
+            status: ok ? 'completed' : 'failed',
+            dispatch: { durable: true },
+          },
+        }),
+      }],
+      isError: !ok,
+    };
+  });
+
+  const payload = JSON.parse(result.content[0].text);
+  assert.equal(payload.ok, true);
+  assert.equal(requestIds.length, 2);
+  assert.equal(new Set(requestIds).size, 2);
+  assert.equal(payload.steps[0].attemptCount, 2);
+  assert.deepEqual(payload.steps[0].attempts.map((attempt) => attempt.status), ['failed', 'passed']);
 });
 
 test('parseArgs keeps repeated launch categories and extras', () => {
@@ -1242,11 +2092,6 @@ test('clear-app-data requires an explicit package and builds adb pm clear args',
   assert.match(String(missingPackage.stderr), /packageName is required for clear-app-data/);
 
   assert.deepEqual(clearAppDataAdbArgs('com.example.app'), ['shell', 'pm', 'clear', 'com.example.app']);
-  const args = buildBridgeCliArgs('clear-app-data', { packageName: 'com.example.app' });
-  assert.deepEqual(args.slice(0, 2), [cliPath, 'clear-app-data']);
-  const packageIndex = args.indexOf('--package-name');
-  assert.notEqual(packageIndex, -1);
-  assert.equal(args[packageIndex + 1], 'com.example.app');
 });
 
 test('launch helpers parse and normalize Android Activity components', () => {
@@ -1308,6 +2153,8 @@ test('help documents every implemented CLI command', () => {
     assert.match(helpText, new RegExp(`^\\s{2}${escapeRegExp(command)}\\s`, 'm'));
   }
   assert.match(helpText, /^\s{2}help\s/m);
+  assert.doesNotMatch(helpText, /--compact|compact tree|--visible-only|--max-nodes/);
+  assert.match(helpText, /complete original Android View tree/);
 });
 
 test('ADB input fallback is limited to ASCII text', () => {
@@ -1410,23 +2257,157 @@ test('screenshot default output path uses generated artifacts unless explicit', 
   );
 });
 
-test('MCP generated artifact directory follows the caller git ignore rules', () => {
-  const repo = makeGitRepo(
-    {
-      'settings.gradle': 'pluginManagement {}\n',
-      'examples/android-native-sample/settings.gradle.kts': 'rootProject.name = "sample"\n',
-    },
-    'build/\n',
-  );
-  const sample = path.join(repo, 'examples', 'android-native-sample');
+test('screenshot starts raw frame capture without waiting for a stalled full foreground dump', async (t) => {
+  if (process.platform === 'win32') {
+    t.skip('the deterministic fake adb transport in this regression is POSIX-only');
+    return;
+  }
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-app-bridge-screenshot-routing-'));
+  const adbPath = path.join(directory, 'adb');
+  const probeStartedPath = path.join(directory, 'probe-started');
+  const captureStartedPath = path.join(directory, 'capture-started');
+  const releaseProbePath = path.join(directory, 'release-probe');
+  const framePath = path.join(directory, 'frame.png');
+  const outputPath = path.join(directory, 'captured.png');
+  const frame = Buffer.alloc(24);
+  Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(frame, 0);
+  frame.writeUInt32BE(1080, 16);
+  frame.writeUInt32BE(2400, 20);
+  fs.writeFileSync(framePath, frame);
+  fs.writeFileSync(adbPath, [
+    '#!/bin/sh',
+    'case "$*" in',
+    `  *"shell dumpsys window"*) touch '${probeStartedPath}'; while [ ! -f '${releaseProbePath}' ]; do sleep 0.01; done; echo 'mCurrentFocus=Window{1 u0 com.example.system/.AuthActivity}' ;;`,
+    `  *"exec-out screencap -p"*) touch '${captureStartedPath}'; cat '${framePath}' ;;`,
+    '  *) echo "unexpected fake adb call: $*" >&2; exit 2 ;;',
+    'esac',
+    '',
+  ].join('\n'));
+  fs.chmodSync(adbPath, 0o755);
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
 
-  withCwd(sample, () => {
-    const args = buildBridgeCliArgs('screenshot', {});
-    const artifactDirIndex = args.indexOf('--artifact-dir');
-    assert.notEqual(artifactDirIndex, -1);
-    assert.equal(args[artifactDirIndex + 1], path.join(sample, 'build', 'ai_app_bridge_artifacts'));
-    assert.equal(defaultArtifactDirFor('screenshot', {}), path.join(sample, 'build', 'ai_app_bridge_artifacts'));
+  const pending = executeCommand('screenshot', {
+    adb: adbPath,
+    adbTimeoutMs: 5_000,
+    serial: 'fake-device',
+    packageName: 'com.example.app',
+    outFile: outputPath,
   });
+  const firstTransportStarted = await (async () => {
+    const deadline = Date.now() + 3_000;
+    while (Date.now() < deadline) {
+      if (fs.existsSync(probeStartedPath) || fs.existsSync(captureStartedPath)) return true;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    return false;
+  })();
+  const captureStartedBeforeProbeRelease = fs.existsSync(captureStartedPath);
+  fs.writeFileSync(releaseProbePath, 'release');
+  const result = await pending;
+
+  assert.equal(firstTransportStarted, true, 'the fake adb transport did not start');
+  assert.equal(
+    captureStartedBeforeProbeRelease,
+    true,
+    'raw screencap must not be queued behind a potentially 15-second dumpsys window probe',
+  );
+  assert.equal(fs.existsSync(outputPath), true);
+  assert.equal(result.width, 1080);
+  assert.equal(result.height, 2400);
+});
+
+test('a timed-out screenshot attribution probe never reconnects the shared ADB transport', async (t) => {
+  if (process.platform === 'win32') {
+    t.skip('the deterministic fake adb transport in this regression is POSIX-only');
+    return;
+  }
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-app-bridge-screenshot-attribution-'));
+  const adbPath = path.join(directory, 'adb');
+  const callsPath = path.join(directory, 'calls.jsonl');
+  const outputPath = path.join(directory, 'captured.png');
+  fs.writeFileSync(adbPath, [
+    '#!/usr/bin/env node',
+    "const fs = require('fs');",
+    `const callsPath = ${JSON.stringify(callsPath)};`,
+    "const args = process.argv.slice(2);",
+    "fs.appendFileSync(callsPath, JSON.stringify(args) + '\\n');",
+    "const command = args.join(' ');",
+    "if (command.includes('exec-out screencap -p')) {",
+    "  const frame = Buffer.alloc(24);",
+    "  Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(frame, 0);",
+    "  frame.writeUInt32BE(1080, 16);",
+    "  frame.writeUInt32BE(2400, 20);",
+    "  process.stdout.write(frame);",
+    "} else if (command.includes('shell dumpsys window') || command.includes('shell dumpsys activity')) {",
+    "  setInterval(() => {}, 1000);",
+    "} else if (command.endsWith('shell true')) {",
+    "  process.exit(1);",
+    "} else if (command.endsWith('reconnect') || command.endsWith('wait-for-device')) {",
+    "  process.stdout.write('ok');",
+    "} else {",
+    "  console.error(`unexpected fake adb call: ${command}`);",
+    "  process.exit(2);",
+    "}",
+    '',
+  ].join('\n'));
+  fs.chmodSync(adbPath, 0o755);
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+
+  const result = await executeCommand('screenshot', {
+    adb: adbPath,
+    adbTimeoutMs: 3_000,
+    adbKillGraceMs: 10,
+    adbTimeoutRecoveryMs: 1_000,
+    serial: 'fake-device',
+    packageName: 'com.example.app',
+    outFile: outputPath,
+  });
+
+  const calls = fs.readFileSync(callsPath, 'utf8')
+    .trim()
+    .split('\n')
+    .filter(Boolean)
+    .map((line) => JSON.parse(line));
+  assert.equal(result.ok, true);
+  assert.equal(result.foregroundAttribution.status, 'unavailable');
+  assert.equal(calls.some((args) => args.at(-1) === 'reconnect'), false, JSON.stringify(calls));
+  assert.equal(calls.some((args) => args.at(-1) === 'true'), false, JSON.stringify(calls));
+});
+
+test('screenshot reports a bounded ADB timeout instead of an exit-code-null transport error', async (t) => {
+  if (process.platform === 'win32') {
+    t.skip('the deterministic fake adb transport in this regression is POSIX-only');
+    return;
+  }
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-app-bridge-screenshot-timeout-'));
+  const adbPath = path.join(directory, 'adb');
+  const outputPath = path.join(directory, 'captured.png');
+  fs.writeFileSync(adbPath, [
+    '#!/usr/bin/env node',
+    "const args = process.argv.slice(2).join(' ');",
+    "if (args.includes('exec-out screencap -p')) { setInterval(() => {}, 1000); }",
+    "else if (args.includes('shell dumpsys window')) { console.log('mCurrentFocus=Window{1 u0 com.example.system/.AuthActivity}'); }",
+    "else { console.error(`unexpected fake adb call: ${args}`); process.exit(2); }",
+    '',
+  ].join('\n'));
+  fs.chmodSync(adbPath, 0o755);
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+
+  await assert.rejects(
+    () => executeCommand('screenshot', {
+      adb: adbPath,
+      adbTimeoutMs: 50,
+      serial: 'fake-device',
+      packageName: 'com.example.app',
+      outFile: outputPath,
+    }),
+    (error) => (
+      error.code === 'adb_timeout'
+      && /adb timed out after 50ms/.test(error.message)
+      && /exec-out screencap -p/.test(error.message)
+      && !/exit code null/.test(error.message)
+    ),
+  );
 });
 
 test('generated screenshot artifact pruning keeps the newest 20 per prefix', async () => {
@@ -1668,6 +2649,79 @@ test('parses foreground package and activity from window dumpsys lines', () => {
   assert.equal(foreground.activity, 'com.example.reader.ui.activity.MainActivity');
 });
 
+test('foreground observation uses the bounded display probe before heavyweight window dumps', async (t) => {
+  if (process.platform === 'win32') {
+    t.skip('the deterministic fake adb transport in this regression is POSIX-only');
+    return;
+  }
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-app-bridge-foreground-observation-'));
+  const adbPath = path.join(directory, 'adb');
+  fs.writeFileSync(adbPath, [
+    '#!/bin/sh',
+    'case "$*" in',
+    "  *\"shell dumpsys window displays\"*) echo 'mCurrentFocus=Window{123 u0 org.wikipedia.dev/org.wikipedia.main.MainActivity}' ;;",
+    '  *) echo "heavy foreground probe must not run: $*" >&2; exit 2 ;;',
+    'esac',
+    '',
+  ].join('\n'));
+  fs.chmodSync(adbPath, 0o755);
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const fixtureOutput = execFileSync(adbPath, [
+    '-s', 'fake-device', 'shell', 'dumpsys', 'window', 'displays',
+  ], { encoding: 'utf8', timeout: 1_000 });
+  assert.match(fixtureOutput, /mCurrentFocus/);
+
+  const foreground = await foregroundWindowForOptions({
+    adb: adbPath,
+    adbTimeoutMs: 5_000,
+    adbKillGraceMs: 10,
+    serial: 'fake-device',
+  });
+
+  assert.equal(foreground.ok, true, JSON.stringify({ foreground }));
+  assert.equal(foreground.source, 'mCurrentFocus');
+  assert.equal(foreground.packageName, 'org.wikipedia.dev');
+  assert.equal(foreground.activity, 'org.wikipedia.main.MainActivity');
+  assert.equal(foreground.probeAttempts, 1);
+});
+
+test('page-summary foreground probe outlasts one in-flight observation command', async (t) => {
+  if (process.platform === 'win32') {
+    t.skip('the deterministic fake adb transport in this regression is POSIX-only');
+    return;
+  }
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-app-bridge-foreground-probe-budget-'));
+  const adbPath = path.join(directory, 'adb');
+  fs.writeFileSync(adbPath, [
+    '#!/bin/sh',
+    'case "$*" in',
+    "  *\"shell dumpsys window displays\"*)",
+    '    sleep 0.4',
+    "    echo 'mCurrentFocus=Window{123 u0 org.wikipedia.dev/org.wikipedia.main.MainActivity}'",
+    '    ;;',
+    '  *) echo "heavy foreground probe must not run: $*" >&2; exit 2 ;;',
+    'esac',
+    '',
+  ].join('\n'));
+  fs.chmodSync(adbPath, 0o755);
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+
+  const startedAtMs = Date.now();
+  const foreground = await foregroundWindowForOptions({
+    adb: adbPath,
+    adbTimeoutMs: 5_000,
+    adbKillGraceMs: 10,
+    serial: 'fake-device',
+  });
+  const elapsedMs = Date.now() - startedAtMs;
+
+  assert.equal(foreground.ok, true, JSON.stringify({ foreground }));
+  assert.equal(foreground.packageName, 'org.wikipedia.dev');
+  assert.equal(foreground.probeAttempts, 1);
+  assert.ok(elapsedMs >= 350, `probe returned before the 400ms holder finished: ${elapsedMs}ms`);
+  assert.ok(elapsedMs < 1_000, `page-summary probe should not fall through to heavier dumps: ${elapsedMs}ms`);
+});
+
 test('tap-text candidate selection skips offscreen bridge nodes', () => {
   const tree = {
     root: {
@@ -1771,6 +2825,320 @@ test('flutter tap fallback resolves operable text to physical coordinates', () =
   });
 });
 
+test('flutter tap selector keeps unique-text behavior and closes over page-summary element keys', () => {
+  const operable = {
+    viewport: {
+      devicePixelRatio: 3,
+      logicalWidth: 360,
+      logicalHeight: 800,
+      physicalWidth: 1080,
+      physicalHeight: 2400,
+    },
+    nodes: [
+      {
+        id: 7,
+        widgetType: 'Text',
+        text: '打开设置',
+        actions: ['tap'],
+        tap: { bounds: { left: 20, top: 40, right: 180, bottom: 88 } },
+      },
+    ],
+  };
+  const summaryElement = uiElementsFromFlutterTree({ operable }).elements[0];
+
+  const byText = resolveFlutterTapTarget(operable, { targetText: '打开设置' });
+  assert.equal(byText.ok, true);
+  assert.equal(byText.elementKey, summaryElement.key);
+  assert.equal(byText.node.id, 7);
+
+  const byKey = resolveFlutterTapTarget(operable, {
+    targetText: '打开设置',
+    elementKey: summaryElement.key,
+  });
+  assert.equal(byKey.ok, true);
+  assert.equal(byKey.elementKey, summaryElement.key);
+  assert.deepEqual(byKey.bounds, { left: 20, top: 40, right: 180, bottom: 88 });
+});
+
+test('flutter tap selector requires explicit disambiguation for duplicate text at different targets', () => {
+  const operable = {
+    viewport: { devicePixelRatio: 3 },
+    nodes: [
+      {
+        id: 10,
+        widgetType: 'Text',
+        text: '跟随系统',
+        actions: ['tap'],
+        tap: { bounds: { left: 176, top: 191, right: 326, bottom: 239 } },
+      },
+      {
+        id: 11,
+        widgetType: 'RichText',
+        text: '跟随系统',
+        actions: ['tap'],
+        tap: { bounds: { left: 176, top: 254, right: 326, bottom: 302 } },
+      },
+      {
+        id: 12,
+        widgetType: 'Text',
+        text: '跟随系统',
+        actions: ['tap'],
+        tap: { bounds: { left: 176, top: 317, right: 326, bottom: 367 } },
+      },
+    ],
+  };
+
+  const ambiguous = resolveFlutterTapTarget(operable, { targetText: '跟随系统' });
+  assert.equal(ambiguous.ok, false);
+  assert.equal(ambiguous.error, 'flutter_selector_ambiguous');
+  assert.equal(ambiguous.matchCount, 3);
+  assert.equal(ambiguous.targetCount, 3);
+  assert.deepEqual(ambiguous.candidates.map((candidate) => candidate.nodeId), [10, 11, 12]);
+
+  const second = resolveFlutterTapTarget(operable, {
+    targetText: '跟随系统',
+    occurrence: 2,
+  });
+  assert.equal(second.ok, true);
+  assert.equal(second.node.id, 11);
+  assert.equal(second.occurrence, 2);
+
+  const secondKey = uiElementsFromFlutterTree({ operable }).elements
+    .find((element) => element.id === 'flutter-operable-11').key;
+  const secondByKey = resolveFlutterTapTarget(operable, {
+    targetText: '跟随系统',
+    elementKey: secondKey,
+  });
+  assert.equal(secondByKey.ok, true);
+  assert.equal(secondByKey.node.id, 11);
+  assert.equal(secondByKey.elementKey, secondKey);
+});
+
+test('flutter occurrence uses deterministic visual order instead of framework traversal order', () => {
+  const operable = {
+    viewport: { devicePixelRatio: 2 },
+    nodes: [
+      {
+        id: 40,
+        widgetType: 'Text',
+        text: '选择',
+        actions: ['tap'],
+        tap: { bounds: { left: 20, top: 300, right: 180, bottom: 348 } },
+      },
+      {
+        id: 41,
+        widgetType: 'Text',
+        text: '选择',
+        actions: ['tap'],
+        tap: { bounds: { left: 20, top: 100, right: 180, bottom: 148 } },
+      },
+    ],
+  };
+
+  const first = resolveFlutterTapTarget(operable, {
+    targetText: '选择',
+    occurrence: 1,
+  });
+  assert.equal(first.ok, true);
+  assert.equal(first.node.id, 41);
+
+  const ambiguous = resolveFlutterTapTarget(operable, { targetText: '选择' });
+  assert.deepEqual(ambiguous.candidates.map((candidate) => candidate.nodeId), [41, 40]);
+});
+
+test('flutter tap selector excludes same-text targets whose tap center is outside the viewport', () => {
+  const operable = {
+    viewport: {
+      devicePixelRatio: 2,
+      logicalWidth: 360,
+      logicalHeight: 800,
+      physicalWidth: 720,
+      physicalHeight: 1600,
+    },
+    nodes: [
+      {
+        id: 50,
+        widgetType: 'Text',
+        text: '选择',
+        actions: ['tap'],
+        tap: { bounds: { left: 20, top: 900, right: 180, bottom: 948 } },
+      },
+      {
+        id: 51,
+        widgetType: 'Text',
+        text: '选择',
+        actions: ['tap'],
+        tap: { bounds: { left: 20, top: 100, right: 180, bottom: 148 } },
+      },
+    ],
+  };
+
+  const selected = resolveFlutterTapTarget(operable, { targetText: '选择' });
+
+  assert.equal(selected.ok, true);
+  assert.equal(selected.node.id, 51);
+  assert.equal(selected.matchCount, 1);
+  assert.equal(selected.targetCount, 1);
+});
+
+test('flutter tap selector treats duplicate render nodes with the same tap bounds as one target', () => {
+  const sharedBounds = { left: 176, top: 191, right: 326, bottom: 239 };
+  const operable = {
+    viewport: { devicePixelRatio: 3 },
+    nodes: [
+      { id: 13, widgetType: 'Text', text: '跟随系统', actions: ['tap'], tap: { bounds: sharedBounds } },
+      { id: 14, widgetType: 'RichText', text: '跟随系统', actions: ['tap'], tap: { bounds: sharedBounds } },
+    ],
+  };
+
+  const result = resolveFlutterTapTarget(operable, { targetText: '跟随系统' });
+  assert.equal(result.ok, true);
+  assert.equal(result.matchCount, 2);
+  assert.equal(result.targetCount, 1);
+  assert.deepEqual(result.bounds, sharedBounds);
+});
+
+test('flutter tap selector rejects an invalid or stale element key without text fallback', () => {
+  const operable = {
+    viewport: { devicePixelRatio: 2 },
+    nodes: [
+      {
+        id: 20,
+        widgetType: 'Text',
+        text: '继续',
+        actions: ['tap'],
+        tap: { bounds: { left: 40, top: 80, right: 240, bottom: 140 } },
+      },
+    ],
+  };
+
+  const stale = resolveFlutterTapTarget(operable, {
+    targetText: '继续',
+    elementKey: 'flutter:stale-page-element',
+  });
+  assert.equal(stale.ok, false);
+  assert.equal(stale.error, 'flutter_selector_stale');
+  assert.equal(stale.reason, 'element_key_not_found_in_current_snapshot');
+  assert.equal(stale.node, undefined);
+  assert.equal(stale.candidates.length, 1);
+});
+
+test('flutter tap selector does not interpret a substring as an exact visible label', () => {
+  const operable = {
+    viewport: { devicePixelRatio: 2 },
+    nodes: [{
+      id: 21,
+      widgetType: 'Text',
+      text: '取消安装',
+      actions: ['tap'],
+      tap: { bounds: { left: 40, top: 80, right: 240, bottom: 140 } },
+    }],
+  };
+
+  const result = resolveFlutterTapTarget(operable, { targetText: '安装' });
+  assert.equal(result.ok, false);
+  assert.equal(result.error, 'flutter_selector_not_found');
+});
+
+test('flutter tap selector rejects a key from another semantic page with identical controls', () => {
+  const base = {
+    viewport: { devicePixelRatio: 2, physicalWidth: 720, physicalHeight: 1600 },
+    nodes: [{
+      id: 22,
+      widgetType: 'Text',
+      text: '继续',
+      actions: ['tap'],
+      tap: { bounds: { left: 40, top: 80, right: 240, bottom: 140 } },
+    }],
+  };
+  const firstPage = {
+    operable: base,
+    semantics: { root: { nodeId: 1, label: '步骤一', children: [] } },
+  };
+  const secondPage = {
+    operable: base,
+    semantics: { root: { nodeId: 1, label: '步骤二', children: [] } },
+  };
+  const firstKey = uiElementsFromFlutterTree(firstPage).elements[0].key;
+  const secondProjection = uiElementsFromFlutterTree(secondPage);
+  const currentOperable = {
+    ...base,
+    pageGeneration: secondProjection.generation,
+  };
+
+  const result = resolveFlutterTapTarget(currentOperable, {
+    targetText: '继续',
+    elementKey: firstKey,
+  });
+  assert.equal(result.ok, false);
+  assert.equal(result.error, 'flutter_selector_stale');
+});
+
+test('flutter physical viewport scales logical fallback dimensions with DPR', () => {
+  assert.deepEqual(flutterPhysicalViewport({
+    devicePixelRatio: 3,
+    logicalWidth: 360,
+    logicalHeight: 800,
+  }), {
+    left: 0,
+    top: 0,
+    right: 1080,
+    bottom: 2400,
+    width: 1080,
+    height: 2400,
+  });
+});
+
+test('tap-flutter-text never dispatches an ambiguous or stale selector', async () => {
+  const operable = {
+    viewport: { devicePixelRatio: 2, physicalWidth: 720, physicalHeight: 1600 },
+    nodes: [
+      {
+        id: 30,
+        widgetType: 'Text',
+        text: '同名操作',
+        actions: ['tap'],
+        tap: { bounds: { left: 20, top: 100, right: 180, bottom: 148 } },
+      },
+      {
+        id: 31,
+        widgetType: 'Text',
+        text: '同名操作',
+        actions: ['tap'],
+        tap: { bounds: { left: 20, top: 200, right: 180, bottom: 248 } },
+      },
+    ],
+  };
+  const taps = [];
+  const dependencies = {
+    flutterNodes: async () => operable,
+    tap: async (_ctx, x, y) => {
+      taps.push({ x, y });
+      return { ok: true, transport: 'test' };
+    },
+    maybeHideKeyboardForPoint: async () => ({
+      dismissed: false,
+      state: { ok: true, visible: false },
+      decision: { dismiss: false, reason: 'keyboard_not_visible' },
+    }),
+  };
+
+  const ambiguous = await tapFlutterText({}, '同名操作', {}, dependencies);
+  assert.equal(ambiguous.error, 'flutter_selector_ambiguous');
+  assert.equal(taps.length, 0);
+
+  const stale = await tapFlutterText({}, '同名操作', {
+    elementKey: 'flutter:stale-page-element',
+  }, dependencies);
+  assert.equal(stale.error, 'flutter_selector_stale');
+  assert.equal(taps.length, 0);
+
+  const second = await tapFlutterText({}, '同名操作', { occurrence: 2 }, dependencies);
+  assert.equal(second.ok, true);
+  assert.deepEqual(taps, [{ x: 200, y: 448 }]);
+  assert.equal(second.node.id, 31);
+});
+
 test('parses visible Android keyboard state from dumpsys input_method markers', () => {
   const visible = parseKeyboardState('mInputShown=true\nmImeWindowVis=0x1');
   assert.equal(visible.ok, true);
@@ -1816,6 +3184,26 @@ test('parses UIAutomator root viewport for keyboard-aware fallback taps', () => 
     bottom: 2780,
     width: 1264,
     height: 2780,
+  });
+});
+
+test('parses Appium UiAutomator2 class-name root viewport', () => {
+  const viewport = parseUiaViewport([
+    "<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>",
+    '<hierarchy index="0" class="hierarchy" rotation="3" width="2414" height="1080">',
+    '<android.widget.FrameLayout index="0" class="android.widget.FrameLayout" bounds="[0,0][2414,1080]">',
+    '<android.view.View index="0" bounds="[20,30][200,140]" />',
+    '</android.widget.FrameLayout>',
+    '</hierarchy>',
+  ].join(''));
+
+  assert.deepEqual(viewport, {
+    left: 0,
+    top: 0,
+    right: 2414,
+    bottom: 1080,
+    width: 2414,
+    height: 1080,
   });
 });
 
@@ -1891,6 +3279,37 @@ test('compacts UIAutomator tree by resource id and visible viewport', () => {
   assert.equal(compact.nodes[0].resourceId, 'app:id/title');
 });
 
+test('compacts and resolves tap targets from Appium UiAutomator2 class-name XML', () => {
+  const xml = [
+    "<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>",
+    '<hierarchy index="0" class="hierarchy" rotation="3" width="2414" height="1080">',
+    '<android.widget.FrameLayout index="0" class="android.widget.FrameLayout" package="org.example" bounds="[0,0][2414,1080]">',
+    '<android.view.View index="0" text="更多" content-desc="" resource-id="org.example:id/more" class="android.view.View" package="org.example" clickable="true" enabled="true" bounds="[2100,80][2300,220]" />',
+    '</android.widget.FrameLayout>',
+    '</hierarchy>',
+  ].join('');
+
+  const compact = compactUiaTree(xml, { visibleOnly: true });
+  const target = findUiaNodeByAny(xml, { texts: ['更多'], exact: true });
+
+  assert.equal(compact.scannedNodes, 2);
+  assert.deepEqual(compact.nodes.map((node) => node.text).filter(Boolean), ['更多']);
+  assert.deepEqual(target, {
+    left: 2100,
+    top: 80,
+    right: 2300,
+    bottom: 220,
+    matched: {
+      text: '更多',
+      contentDescription: '',
+      resourceId: 'org.example:id/more',
+      className: 'android.view.View',
+      clickable: true,
+      target: '更多',
+    },
+  });
+});
+
 test('status compacts large Flutter layout dumps by default', () => {
   const status = compactStatus({
     ok: true,
@@ -1953,6 +3372,25 @@ test('uiautomator lock path is stable and filesystem-safe', () => {
   assert.equal(path.dirname(lockPath), os.tmpdir());
   assert.match(path.basename(lockPath), /^ai-app-bridge-uiautomator-/);
   assert.doesNotMatch(path.basename(lockPath), /[:\\/\s]/);
+});
+
+test('uia tree is removed and never issues adb', async () => {
+  let adbCalls = 0;
+  await assert.rejects(
+    uiaTree({ serial: 'device-1', adb: 'adb' }, {
+      runAdb: async () => {
+        adbCalls += 1;
+        throw new Error('Android UIA must not issue adb');
+      },
+      uia2Provider: {
+        source: async () => {
+          throw new Error('Android UIA must not attach UiA2');
+        },
+      },
+    }),
+    (error) => error?.code === 'uia_removed',
+  );
+  assert.equal(adbCalls, 0);
 });
 
 test('file lock serializes concurrent uiautomator-style work', async () => {
@@ -2079,6 +3517,168 @@ test('wait-text conditions require page context, activity, and absent text', () 
   }).reason, 'activity_mismatch');
 });
 
+test('wait-text races bridge status and tree, and skips UIA when a fast source satisfies the sentinel', async () => {
+  const calls = [];
+  let releaseStatus;
+  const status = new Promise((resolve) => { releaseStatus = resolve; });
+  const result = await Promise.race([
+    waitText({}, 'Ready', { timeoutSec: 1 }, {
+      loadStatus: async () => {
+        calls.push('status');
+        return status;
+      },
+      loadBridgeTree: async () => {
+        calls.push('tree');
+        releaseStatus({ activity: { current: 'com.example.fast.FastActivity' } });
+        return {
+          activity: 'com.example.fast.FastActivity',
+          root: { text: 'Ready', children: [] },
+        };
+      },
+      loadUiaTree: async () => {
+        calls.push('uia-tree');
+        return '<hierarchy><node text="Ready" /></hierarchy>';
+      },
+    }),
+    new Promise((_, reject) => setTimeout(() => reject(new Error('fast bridge sentinel timed out')), 100)),
+  ]);
+
+  assert.equal(result.ok, true);
+  assert.equal(result.matched.source, 'bridge-tree');
+  assert.deepEqual(calls, ['status', 'tree']);
+});
+
+test('wait-text does not start UIA after a short bridge budget', async () => {
+  const calls = [];
+  const unavailable = new Promise(() => {});
+  const result = await waitText({}, 'Ready', { timeoutSec: 0.05 }, {
+    bridgeProbeBudgetMs: 5,
+    pollIntervalMs: 5,
+    loadStatus: async () => {
+      calls.push('status');
+      return unavailable;
+    },
+    loadBridgeTree: async () => {
+      calls.push('tree');
+      return unavailable;
+    },
+    loadUiaTree: async () => {
+      calls.push('uia-tree');
+      return '<hierarchy><node text="Ready" /></hierarchy>';
+    },
+  });
+
+  assert.equal(result.ok, false);
+  assert.equal(result.error, 'text_not_found');
+  assert.equal(calls.includes('uia-tree'), false);
+});
+
+test('wait-text re-samples Flutter bridge state during an autonomous transition', async () => {
+  const unavailable = new Promise(() => {});
+  let statusReads = 0;
+  const result = await Promise.race([
+    waitText({}, 'Home Ready', { timeoutSec: 0.15 }, {
+      bridgeProbeBudgetMs: 1,
+      pollIntervalMs: 10,
+      loadStatus: async () => {
+        statusReads += 1;
+        return {
+          activity: { current: 'com.example.flutter.MainActivity' },
+          flutter: {
+            layout: {
+              operable: {
+                nodes: [{
+                  widgetType: 'Text',
+                  text: statusReads === 1 ? 'Leaving detail page' : 'Home Ready',
+                  actions: [],
+                }],
+              },
+            },
+          },
+        };
+      },
+      loadBridgeTree: async () => ({
+        activity: 'com.example.flutter.MainActivity',
+        root: { text: 'Leaving detail page', children: [] },
+      }),
+      loadUiaTree: async () => unavailable,
+    }),
+    new Promise((_, reject) => setTimeout(() => {
+      reject(new Error('wait-text did not re-sample Flutter bridge state'));
+    }, 300)),
+  ]);
+
+  assert.equal(result.ok, true);
+  assert.equal(result.matched.source, 'bridge-status');
+  assert.ok(statusReads >= 2);
+});
+
+test('wait-text caps one pending snapshot probe to the remaining timeout budget', async () => {
+  const unavailable = new Promise(() => {});
+  const startedAtMs = Date.now();
+  const result = await Promise.race([
+    waitText({}, 'Never Present', { timeoutSec: 0.04 }, {
+      bridgeProbeBudgetMs: 1,
+      pollIntervalMs: 1_000,
+      loadStatus: async () => unavailable,
+      loadBridgeTree: async () => unavailable,
+      loadUiaTree: async () => unavailable,
+    }),
+    new Promise((_, reject) => setTimeout(() => {
+      reject(new Error('one snapshot probe exceeded the wait-text timeout budget'));
+    }, 200)),
+  ]);
+  const elapsedMs = Date.now() - startedAtMs;
+
+  assert.equal(result.ok, false);
+  assert.equal(result.error, 'text_not_found');
+  assert.ok(elapsedMs < 150, `wait-text took ${elapsedMs}ms for a 40ms timeout`);
+});
+
+test('wait-text keeps each slow snapshot source to one in-flight probe while polling', async () => {
+  const unavailable = new Promise(() => {});
+  const calls = { status: 0, tree: 0, uia: 0 };
+  const result = await waitText({}, 'Never Present', { timeoutSec: 0.04 }, {
+    bridgeProbeBudgetMs: 1,
+    pollIntervalMs: 5,
+    loadStatus: async () => {
+      calls.status += 1;
+      return unavailable;
+    },
+    loadBridgeTree: async () => {
+      calls.tree += 1;
+      return unavailable;
+    },
+    loadUiaTree: async () => {
+      calls.uia += 1;
+      return unavailable;
+    },
+  });
+
+  assert.equal(result.ok, false);
+  assert.deepEqual(calls, { status: 1, tree: 1, uia: 0 });
+});
+
+test('wait-text never sleeps past its overall timeout deadline', async () => {
+  let nowMs = 0;
+  const sleeps = [];
+  const result = await waitText({}, 'Never Present', { timeoutSec: 0.1 }, {
+    now: () => nowMs,
+    sleep: async (durationMs) => {
+      sleeps.push(durationMs);
+      nowMs += durationMs;
+    },
+    loadStatus: async () => ({}),
+    loadBridgeTree: async () => ({}),
+    loadUiaTree: async () => '<hierarchy />',
+  });
+
+  assert.equal(result.ok, false);
+  assert.equal(result.error, 'text_not_found');
+  assert.equal(nowMs, 100);
+  assert.deepEqual(sleeps, [100]);
+});
+
 test('wait-text status search ignores raw Flutter widget dump text', () => {
   const text = statusSearchText({
     activity: { current: 'dev.flutter.platform_design.MainActivity' },
@@ -2137,6 +3737,697 @@ test('installer assistant recognises ROM installer surfaces and safe positive la
   assert.equal(installerButtonTextsForSurface({ finish: true, market: false }).includes('Close'), false);
   assert.equal(installerButtonTextsForSurface({ finish: true, market: false }).includes('Open'), false);
   assert.equal(installerButtonTextsForSurface({ finish: false, market: true }).includes('Install'), false);
+});
+
+test('installer observation reports every core element while semantic hints keep Install and Cancel distinct', () => {
+  const xml = `<?xml version="1.0"?><hierarchy>
+    <node class="android.widget.FrameLayout" clickable="false" enabled="true" bounds="[0,0][1080,2400]">
+      <node text="检测结果：涉及敏感权限" resource-id="oppo:id/risk" class="android.widget.TextView" clickable="false" enabled="true" bounds="[20,200][1060,400]" />
+      <node text="取消安装" resource-id="oppo:id/cancel" class="android.widget.Button" clickable="true" enabled="true" bounds="[20,1700][500,1850]" />
+      <node text="安装" resource-id="oppo:id/install" class="android.widget.Button" clickable="true" enabled="true" bounds="[580,1700][1060,1850]" />
+      <node text="搜索相关应用" resource-id="oppo:id/search" class="android.widget.Button" clickable="true" enabled="true" bounds="[20,1880][1060,2020]" />
+      <node text="" content-desc="设置" resource-id="oppo:id/settings" class="android.widget.ImageButton" clickable="true" enabled="true" bounds="[900,20][1060,180]" />
+    </node>
+  </hierarchy>`;
+  const elements = installerPageElements(xml);
+  const candidates = installerIntentCandidates(xml, {
+    installer: true,
+    market: false,
+    finish: false,
+    source: 'installer_package',
+  });
+  assert.deepEqual(elements.map((element) => [element.label, element.role, element.actionable]), [
+    ['检测结果：涉及敏感权限', 'text', false],
+    ['取消安装', 'button', true],
+    ['安装', 'button', true],
+    ['搜索相关应用', 'button', true],
+    ['设置', 'button', true],
+  ]);
+  assert.deepEqual(candidates.map((candidate) => [candidate.intent, candidate.label]), [
+    ['cancel', '取消安装'],
+    ['confirm', '安装'],
+    ['other', '搜索相关应用'],
+    ['other', '设置'],
+  ]);
+  assert.notEqual(candidates[0].key, candidates[1].key);
+  assert.ok(candidates.every((candidate) => candidate.bounds && candidate.role));
+});
+
+test('installer observation keeps APK transfer lightweight until an installer surface appears', async () => {
+  const home = {
+    ok: true,
+    packageName: 'com.android.launcher',
+    activity: 'Launcher',
+    component: 'com.android.launcher/.Launcher',
+  };
+  let foreground = home;
+  let treeReads = 0;
+  const runtimeContext = {
+    memory: {
+      androidInstallBaselineForeground: home,
+      androidInstallProcess: { done: false, dispatch: 'in_progress' },
+    },
+  };
+  const dependencies = {
+    foregroundWindow: async () => foreground,
+    uiaTree: async () => {
+      treeReads += 1;
+      return `<?xml version="1.0"?><hierarchy>
+        <node text="安装" resource-id="oppo:id/install" class="android.widget.Button" clickable="true" enabled="true" bounds="[580,1700][1060,1850]" />
+      </hierarchy>`;
+    },
+  };
+
+  const transferring = await observeAndroidInstaller({ packageName: 'com.example.app' }, {
+    intervalMs: 700,
+    captureDecisionScreenshot: false,
+  }, runtimeContext, dependencies);
+  assert.equal(transferring.observationMode, 'foreground-only');
+  assert.equal(transferring.surface.installer, false);
+  assert.equal(treeReads, 0);
+
+  foreground = {
+    ok: true,
+    packageName: 'com.oplus.appdetail',
+    activity: 'InstallActivity',
+    component: 'com.oplus.appdetail/.InstallActivity',
+  };
+  const installer = await observeAndroidInstaller({ packageName: 'com.example.app' }, {
+    intervalMs: 700,
+    captureDecisionScreenshot: false,
+  }, runtimeContext, dependencies);
+  assert.equal(installer.observationMode, 'full-tree');
+  assert.equal(installer.surface.installer, true);
+  assert.deepEqual(installer.candidates.map((candidate) => candidate.label), ['安装']);
+  assert.match(installer.generation, /^sha256:/);
+  assert.equal(installer.evidence.length, 1);
+  assert.equal(installer.evidence[0].command, 'uia-tree');
+  assert.equal(installer.evidence[0].result.generation, installer.generation);
+  assert.match(installer.evidence[0].result.value, /text="安装"/);
+  assert.equal(
+    installer.evidence[0].result.rawBytes,
+    Buffer.byteLength(installer.evidence[0].result.value, 'utf8'),
+  );
+  assert.equal(treeReads, 2); // actionable surfaces are double-sampled before any decision
+});
+
+test('installer observation never attributes an unchanged pre-existing installer page to the new operation', async () => {
+  const foreground = {
+    ok: true,
+    packageName: 'com.oplus.appdetail',
+    activity: 'InstallGuideActivity',
+    component: 'com.oplus.appdetail/.InstallGuideActivity',
+  };
+  const staleXml = [
+    '<?xml version="1.0"?><hierarchy>',
+    '<node text="" resource-id="" class="android.widget.FrameLayout" clickable="false" enabled="true" bounds="[0,0][1080,2400]">',
+    '<node text="另一个应用" resource-id="oppo:id/app_name" class="android.widget.TextView" clickable="false" enabled="true" bounds="[20,100][800,200]" />',
+    '<node text="继续安装" resource-id="oppo:id/install" class="android.widget.Button" clickable="true" enabled="true" bounds="[580,1700][1060,1850]" />',
+    '</node>',
+    '</hierarchy>',
+  ].join('');
+  let treeReads = 0;
+  const observation = await observeAndroidInstaller({ packageName: 'com.example.target' }, {
+    intervalMs: 700,
+    captureDecisionScreenshot: false,
+  }, { memory: {} }, {
+    baselineForeground: foreground,
+    baselineInstallerXml: staleXml,
+    foregroundWindow: async () => foreground,
+    uiaTree: async () => { treeReads += 1; return staleXml; },
+  });
+
+  assert.equal(observation.observationMode, 'baseline-installer-unchanged');
+  assert.equal(observation.operationCorrelation.status, 'unrelated');
+  assert.equal(observation.operationCorrelation.reason, 'baseline_installer_unchanged');
+  assert.deepEqual(observation.candidates.map((candidate) => candidate.label), ['继续安装']);
+  assert.equal(observation.evidence[0].result.value, staleXml);
+  assert.equal(treeReads, 1);
+});
+
+test('unknown OEM foreground is sampled on a cooldown so a later installer dialog is not missed', async () => {
+  const runtimeContext = {
+    memory: {
+      androidInstallBaselineForeground: {
+        ok: true,
+        packageName: 'com.android.launcher',
+        activity: 'Launcher',
+        component: 'com.android.launcher/.Launcher',
+      },
+      androidInstallProcess: { done: false, dispatch: 'in_progress' },
+    },
+  };
+  const foreground = {
+    ok: true,
+    packageName: 'vendor.guard',
+    activity: 'GateActivity',
+    component: 'vendor.guard/.GateActivity',
+  };
+  let nowMs = 1_000;
+  let treeReads = 0;
+  let showInstaller = false;
+  const dependencies = {
+    now: () => nowMs,
+    foregroundWindow: async () => foreground,
+    uiaTree: async () => {
+      treeReads += 1;
+      return showInstaller
+        ? '<hierarchy><node text="未知来源" /><node text="继续安装" clickable="true" enabled="true" bounds="[500,1600][1000,1800]" /></hierarchy>'
+        : '<hierarchy><node text="Preparing security check" /></hierarchy>';
+    },
+  };
+  const options = {
+    intervalMs: 700,
+    unknownInstallerProbeIntervalMs: 5_000,
+    captureDecisionScreenshot: false,
+  };
+
+  const first = await observeAndroidInstaller({}, options, runtimeContext, dependencies);
+  assert.equal(first.observationMode, 'full-tree');
+  assert.equal(first.surface.installer, false);
+  assert.equal(treeReads, 1);
+
+  nowMs = 2_000;
+  const cooldown = await observeAndroidInstaller({}, options, runtimeContext, dependencies);
+  assert.equal(cooldown.observationMode, 'foreground-only');
+  assert.equal(treeReads, 1);
+
+  nowMs = 6_000;
+  showInstaller = true;
+  const laterDialog = await observeAndroidInstaller({}, options, runtimeContext, dependencies);
+  assert.equal(laterDialog.observationMode, 'full-tree');
+  assert.equal(laterDialog.surface.installer, true);
+  assert.deepEqual(laterDialog.candidates.map((candidate) => candidate.label), ['继续安装']);
+  assert.equal(treeReads, 3); // initial sample plus the actionable double-sample
+});
+
+test('installer observation rejects a tree and screenshot captured across different activities', async () => {
+  const parsing = {
+    ok: true,
+    packageName: 'com.oplus.appdetail',
+    activity: 'PackageParsingV2Activity',
+    component: 'com.oplus.appdetail/.PackageParsingV2Activity',
+  };
+  const guide = {
+    ok: true,
+    packageName: 'com.oplus.appdetail',
+    activity: 'InstallGuideActivity',
+    component: 'com.oplus.appdetail/.InstallGuideActivity',
+  };
+  const finish = {
+    ok: true,
+    packageName: 'com.oplus.appdetail',
+    activity: 'InstallFinishActivity',
+    component: 'com.oplus.appdetail/.InstallFinishActivity',
+  };
+  let foregroundReads = 0;
+  const result = await observeAndroidInstaller({}, {
+    intervalMs: 700,
+    decisionPolicy: 'agent',
+  }, { memory: {} }, {
+    foregroundWindow: async () => {
+      foregroundReads += 1;
+      return foregroundReads === 1 ? parsing : finish;
+    },
+    uiaTree: async () => '<hierarchy><node text="继续安装" clickable="true" enabled="true" bounds="[500,1600][1000,1800]" /></hierarchy>',
+    captureScreenshot: async () => ({
+      path: '/tmp/stale-installer-shot.png',
+      width: 1080,
+      height: 2400,
+      foreground: guide,
+    }),
+  });
+
+  assert.equal(result.observationMode, 'transient-ui-changed');
+  assert.equal(result.transientUiChanged.reason, 'foreground_changed_during_capture');
+  assert.deepEqual(result.candidates, []);
+  assert.equal(result.tree, null);
+  assert.equal(result.screenshot, null);
+  assert.equal(result.probeError, undefined);
+  assert.equal(result.error, undefined);
+  assert.equal(result.transition.trigger, 'autonomous');
+  assert.equal(result.transition.reason, 'capture_generation_changed');
+  assert.equal(result.transition.to.foreground.component, finish.component);
+  assert.equal(result.transition.to.surface.finish, true);
+});
+
+test('installer observation rejects actionable candidates whose second tree signature moved', async () => {
+  const foreground = {
+    ok: true,
+    packageName: 'com.oplus.appdetail',
+    activity: 'InstallGuideActivity',
+    component: 'com.oplus.appdetail/.InstallGuideActivity',
+  };
+  let treeReads = 0;
+  const result = await observeAndroidInstaller({}, {
+    intervalMs: 700,
+    captureDecisionScreenshot: false,
+  }, { memory: {} }, {
+    foregroundWindow: async () => foreground,
+    uiaTree: async () => {
+      treeReads += 1;
+      return treeReads === 1
+        ? '<hierarchy><node text="继续安装" clickable="true" enabled="true" bounds="[500,1600][1000,1800]" /></hierarchy>'
+        : '<hierarchy><node text="取消" clickable="true" enabled="true" bounds="[20,1700][500,1850]" /></hierarchy>';
+    },
+  });
+
+  assert.equal(treeReads, 2);
+  assert.equal(result.observationMode, 'transient-ui-changed');
+  assert.equal(result.transientUiChanged.reason, 'actionable_signature_changed');
+  assert.deepEqual(result.candidates, []);
+});
+
+test('install-apk provider delegates to the bounded Intent runtime and returns its canonical result', async (t) => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-app-bridge-install-intent-'));
+  const apkPath = path.join(directory, 'app.apk');
+  fs.writeFileSync(apkPath, 'fixture');
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  let childState = { done: false, code: null, stdout: '', stderr: '', error: null };
+  const processHandle = {
+    snapshot: () => ({ ...childState }),
+    wait: async () => ({ ...childState }),
+    cancel: () => { childState = { ...childState, done: true, signal: 'SIGTERM', error: 'cancelled' }; },
+  };
+  let packageReads = 0;
+  const result = await installApk({
+    adb: 'unused',
+    serial: 'device-1',
+    packageName: 'com.example.app',
+    explicitPackageName: true,
+  }, {
+    apkPath,
+    intervalMs: 10,
+    installTimeoutMs: 1_000,
+    decisionTimeoutMs: 100,
+    decisionHardTimeoutMs: 1_000,
+    decisionPolicy: 'agent',
+    executionContext: {
+      requestDecision: async (_request, options) => {
+        assert.deepEqual(options, { timeoutMs: 100, hardTimeoutMs: 1_000 });
+        return { decision: 'choose', choiceId: 'confirm-1' };
+      },
+    },
+  }, {
+    process: processHandle,
+    readPackageState: async () => {
+      packageReads += 1;
+      return packageReads === 1
+        ? { known: true, installed: false }
+        : { known: true, installed: true, paths: ['package:/data/app/base.apk'] };
+    },
+    observeInstaller: async () => ({
+      foreground: { packageName: 'com.oplus.appdetail' },
+      surface: { installer: true, market: false, finish: false, source: 'installer_package' },
+      candidates: [{
+        id: 'confirm-1',
+        key: 'confirm-key',
+        intent: 'confirm',
+        label: '安装',
+        x: 800,
+        y: 1800,
+      }],
+    }),
+    performInstallerAction: async () => {
+      childState = { done: true, code: 0, stdout: 'Success', stderr: '', error: null };
+      return { ok: true, source: 'uiautomator', x: 800, y: 1800 };
+    },
+    sleep: async () => {},
+  });
+
+  assert.equal(result.ok, true);
+  assert.equal(result.action, 'install-apk');
+  assert.equal(result.transport, 'adb');
+  assert.equal(result.packageName, 'com.example.app');
+  assert.equal(result.error, null);
+  assert.equal(result.execution.intent, 'android.install_apk');
+  assert.equal(result.installerActions.length, 1);
+});
+
+test('install-apk reports preflight immediately and runs advisory package and foreground probes concurrently', async (t) => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-app-bridge-install-preflight-'));
+  const apkPath = path.join(directory, 'app.apk');
+  fs.writeFileSync(apkPath, 'fixture');
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+
+  let releasePackageProbe;
+  let releaseForegroundProbe;
+  const packageProbeGate = new Promise((resolve) => { releasePackageProbe = resolve; });
+  const foregroundProbeGate = new Promise((resolve) => { releaseForegroundProbe = resolve; });
+  let packageReads = 0;
+  let packageProbeStarted = false;
+  let foregroundProbeStarted = false;
+  let foregroundProbeTimeoutMs = null;
+  const events = [];
+  const processState = { done: true, code: 0, stdout: 'Success', stderr: '', error: null };
+  const processHandle = {
+    snapshot: () => ({ ...processState }),
+    wait: async () => ({ ...processState }),
+    cancel: () => false,
+  };
+
+  const pending = installApk({
+    adb: 'unused',
+    adbTimeoutMs: 15_000,
+    serial: 'device-1',
+    packageName: 'com.example.app',
+    explicitPackageName: true,
+  }, {
+    apkPath,
+    intervalMs: 10,
+    installTimeoutMs: 1_000,
+    executionContext: { emit: (event) => events.push(event) },
+  }, {
+    process: processHandle,
+    readPackageState: async () => {
+      packageReads += 1;
+      if (packageReads === 1) {
+        packageProbeStarted = true;
+        await packageProbeGate;
+        return { known: true, installed: false };
+      }
+      return { known: true, installed: true, paths: ['package:/data/app/base.apk'] };
+    },
+    foregroundWindow: async (probeContext) => {
+      foregroundProbeStarted = true;
+      foregroundProbeTimeoutMs = probeContext.adbTimeoutMs;
+      await foregroundProbeGate;
+      return {
+        ok: true,
+        packageName: 'com.android.launcher',
+        activity: 'Launcher',
+        component: 'com.android.launcher/.Launcher',
+      };
+    },
+    uiaTree: async () => { throw new Error('must not read a non-installer tree'); },
+    performInstallerAction: async () => { throw new Error('must not act'); },
+    sleep: async () => {},
+  });
+
+  await new Promise((resolve) => setImmediate(resolve));
+  const beforeRelease = {
+    packageProbeStarted,
+    foregroundProbeStarted,
+    eventTypes: events.map((event) => event.type),
+  };
+  releasePackageProbe();
+  releaseForegroundProbe();
+  const result = await pending;
+
+  assert.equal(beforeRelease.packageProbeStarted, true);
+  assert.equal(beforeRelease.foregroundProbeStarted, true);
+  assert.equal(beforeRelease.eventTypes[0], 'intent.preflight.started');
+  assert.equal(foregroundProbeTimeoutMs <= 2_000, true);
+  assert.equal(result.ok, true);
+});
+
+test('install-apk keeps a failed package-state probe unknown instead of claiming the app is absent', async (t) => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-app-bridge-install-unknown-state-'));
+  const apkPath = path.join(directory, 'app.apk');
+  const fakeAdb = path.join(directory, 'adb-fails');
+  fs.writeFileSync(apkPath, 'fixture');
+  fs.writeFileSync(fakeAdb, '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const processState = { done: true, code: 0, stdout: 'Success', stderr: '', error: null };
+
+  const result = await installApk({
+    adb: fakeAdb,
+    serial: 'device-1',
+    packageName: 'com.example.app',
+    explicitPackageName: true,
+  }, {
+    apkPath,
+    intervalMs: 10,
+    installTimeoutMs: 1_000,
+  }, {
+    startInstallProcess: () => ({
+      snapshot: () => ({ ...processState }),
+      wait: async () => ({ ...processState }),
+      cancel: () => false,
+    }),
+    observeInstaller: async () => { throw new Error('must not observe a completed process'); },
+    performInstallerAction: async () => { throw new Error('must not act'); },
+    sleep: async () => {},
+  });
+
+  assert.equal(result.installedBefore.known, false);
+  assert.equal(result.installedBefore.reason, 'package_state_probe_failed');
+  assert.equal(result.installMode, 'unknown_package_state');
+  assert.equal(result.ok, true);
+  assert.equal(result.execution.verification.packageVerified, null);
+});
+
+test('large APK install delegates transport selection to adb and reports the exact requested mode', async (t) => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-app-bridge-large-install-'));
+  const apkPath = path.join(directory, 'large-app.apk');
+  fs.closeSync(fs.openSync(apkPath, 'w'));
+  fs.truncateSync(apkPath, 271 * 1024 * 1024);
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+
+  let starts = 0;
+  let observed = 0;
+  let packageReads = 0;
+  let capturedArgs = null;
+  const result = await installApk({
+    adb: 'unused',
+    serial: 'device-1',
+    packageName: 'org.localsend.localsend_app.debug',
+    explicitPackageName: true,
+  }, {
+    apkPath,
+    intervalMs: 10,
+    installTimeoutMs: 1_000,
+  }, {
+    readPackageState: async () => {
+      packageReads += 1;
+      return { known: true, installed: false };
+    },
+    startInstallProcess: (_ctx, installArgs) => {
+      starts += 1;
+      capturedArgs = [...installArgs];
+      const snapshot = {
+        done: true,
+        code: 1,
+        stdout: '',
+        stderr: 'adb: error: 40847-byte write failed: Undefined error: 0',
+      };
+      return {
+        snapshot: () => ({ ...snapshot }),
+        wait: async () => ({ ...snapshot }),
+        cancel: () => false,
+      };
+    },
+    observeInstaller: async () => {
+      observed += 1;
+      return { surface: { installer: false, market: false } };
+    },
+    performInstallerAction: async () => { throw new Error('must not act'); },
+    sleep: async () => {},
+  });
+
+  assert.equal(starts, 1);
+  assert.equal(observed, 0);
+  assert.equal(packageReads, 2);
+  assert.equal(capturedArgs.includes('--streaming'), false);
+  assert.equal(capturedArgs.includes('--no-streaming'), false);
+  assert.equal(result.transport, 'adb');
+  assert.deepEqual(result.installTransport, {
+    requested: 'auto',
+    selection: 'adb-negotiated',
+    observed: 'not-reported',
+    flag: null,
+    apkBytes: 271 * 1024 * 1024,
+    attempts: 1,
+    dispatch: 'ambiguous',
+    automaticRetry: false,
+    retryDisposition: 'verify-before-retry',
+  });
+  assert.equal(result.process.dispatch, 'ambiguous');
+  assert.equal(result.error, 'adb_install_ambiguous');
+});
+
+test('install-apk honors explicit streaming choices while auto remains the default', async (t) => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-app-bridge-install-transport-'));
+  const apkPath = path.join(directory, 'app.apk');
+  fs.writeFileSync(apkPath, 'fixture');
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+
+  const run = async (streaming) => {
+    let capturedArgs;
+    const result = await installApk({
+      adb: 'unused',
+      serial: 'device-1',
+      packageName: 'com.example.app',
+      explicitPackageName: true,
+    }, {
+      apkPath,
+      streaming,
+      intervalMs: 10,
+      installTimeoutMs: 1_000,
+    }, {
+      readPackageState: async () => ({ known: true, installed: false }),
+      startInstallProcess: (_ctx, installArgs) => {
+        capturedArgs = [...installArgs];
+        const snapshot = { done: true, code: 1, stdout: '', stderr: 'failed' };
+        return {
+          snapshot: () => ({ ...snapshot }),
+          wait: async () => ({ ...snapshot }),
+          cancel: () => false,
+        };
+      },
+      observeInstaller: async () => { throw new Error('must not observe a completed process'); },
+      performInstallerAction: async () => { throw new Error('must not act'); },
+      sleep: async () => {},
+    });
+    return { capturedArgs, result };
+  };
+
+  const forcedStreaming = await run(true);
+  assert.equal(forcedStreaming.capturedArgs.includes('--streaming'), true);
+  assert.equal(forcedStreaming.result.installTransport.requested, 'streaming');
+
+  const forcedPush = await run(false);
+  assert.equal(forcedPush.capturedArgs.includes('--no-streaming'), true);
+  assert.equal(forcedPush.result.installTransport.requested, 'no-streaming');
+});
+
+test('install-apk wires the pre-install foreground into lightweight transfer observation', async (t) => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-app-bridge-install-observation-'));
+  const apkPath = path.join(directory, 'app.apk');
+  fs.writeFileSync(apkPath, 'fixture');
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+
+  const home = {
+    ok: true,
+    packageName: 'com.android.launcher',
+    activity: 'Launcher',
+    component: 'com.android.launcher/.Launcher',
+  };
+  const installer = {
+    ok: true,
+    packageName: 'com.oplus.appdetail',
+    activity: 'InstallActivity',
+    component: 'com.oplus.appdetail/.InstallActivity',
+  };
+  let foreground = home;
+  let foregroundReads = 0;
+  let treeReads = 0;
+  let packageReads = 0;
+  let processState = { done: false, code: null, stdout: '', stderr: '' };
+  const processHandle = {
+    snapshot: () => ({ ...processState }),
+    wait: async () => ({ ...processState }),
+    cancel: () => false,
+  };
+
+  const result = await installApk({
+    adb: 'unused',
+    serial: 'device-1',
+    packageName: 'com.example.app',
+    explicitPackageName: true,
+  }, {
+    apkPath,
+    intervalMs: 10,
+    installTimeoutMs: 1_000,
+    captureDecisionScreenshot: false,
+  }, {
+    process: processHandle,
+    readPackageState: async () => {
+      packageReads += 1;
+      return packageReads === 1
+        ? { known: true, installed: false }
+        : { known: true, installed: true, paths: ['package:/data/app/base.apk'] };
+    },
+    foregroundWindow: async () => {
+      foregroundReads += 1;
+      return foreground;
+    },
+    uiaTree: async () => {
+      treeReads += 1;
+      return '<hierarchy><node text="安装" resource-id="oppo:id/install" clickable="true" enabled="true" bounds="[580,1700][1060,1850]" /></hierarchy>';
+    },
+    performInstallerAction: async () => {
+      processState = { done: true, code: 0, stdout: 'Success', stderr: '' };
+      return { ok: true, source: 'uiautomator' };
+    },
+    sleep: async () => {
+      foreground = installer;
+    },
+  });
+
+  assert.equal(result.ok, true);
+  assert.equal(foregroundReads, 3); // baseline, post-dispatch installer poll, coherence recheck
+  assert.equal(treeReads, 2); // actionable candidates must remain stable across two trees
+  assert.equal(result.execution.verification.packageVerified, true);
+});
+
+test('install-apk captures an existing installer baseline and never acts on that unchanged page', async (t) => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-app-bridge-install-stale-baseline-'));
+  const apkPath = path.join(directory, 'app.apk');
+  fs.writeFileSync(apkPath, 'fixture');
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+
+  const foreground = {
+    ok: true,
+    packageName: 'com.oplus.appdetail',
+    activity: 'InstallGuideActivity',
+    component: 'com.oplus.appdetail/.InstallGuideActivity',
+  };
+  const staleXml = [
+    '<hierarchy>',
+    '<node class="android.widget.FrameLayout" enabled="true" bounds="[0,0][1080,2400]">',
+    '<node text="另一个应用" class="android.widget.TextView" enabled="true" bounds="[20,100][800,200]" />',
+    '<node text="继续安装" resource-id="oppo:id/install" class="android.widget.Button" clickable="true" enabled="true" bounds="[580,1700][1060,1850]" />',
+    '</node>',
+    '</hierarchy>',
+  ].join('');
+  let processState = { done: false, code: null, stdout: '', stderr: '' };
+  let packageReads = 0;
+  let treeReads = 0;
+  let actionCalls = 0;
+  const processHandle = {
+    snapshot: () => ({ ...processState }),
+    wait: async () => ({ ...processState }),
+    cancel: () => false,
+  };
+
+  const result = await installApk({
+    adb: 'unused',
+    serial: 'device-1',
+    packageName: 'com.example.target',
+    explicitPackageName: true,
+  }, {
+    apkPath,
+    intervalMs: 10,
+    installTimeoutMs: 1_000,
+    captureDecisionScreenshot: false,
+  }, {
+    process: processHandle,
+    readPackageState: async () => {
+      packageReads += 1;
+      return packageReads === 1
+        ? { known: true, installed: false }
+        : { known: true, installed: true, paths: ['package:/data/app/base.apk'] };
+    },
+    foregroundWindow: async () => foreground,
+    uiaTree: async () => {
+      treeReads += 1;
+      return staleXml;
+    },
+    performInstallerAction: async () => {
+      actionCalls += 1;
+      return { ok: true };
+    },
+    sleep: async () => {
+      processState = { done: true, code: 0, stdout: 'Success', stderr: '' };
+    },
+  });
+
+  assert.equal(result.ok, true);
+  assert.equal(actionCalls, 0);
+  assert.equal(treeReads, 2); // one pre-operation baseline and one correlated observation
+  assert.deepEqual(result.installerActions, []);
+  assert.equal(result.execution.verification.packageVerified, true);
 });
 
 test('installer assistant can confirm reinstall while avoiding post-install ad taps', () => {
