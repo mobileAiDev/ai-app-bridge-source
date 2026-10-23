@@ -187,7 +187,7 @@ Windows and the three POSIX matrix targets; darwin-arm64 has the local native
 ## Release boundary
 
 The coordinated 0.4.13 release and local upgrade are complete as recorded in
-[the release verification](RELEASE_VERIFICATION_0.4.13_2026-10-15.md).
+[the release verification](https://github.com/mobileAiDev/ai-app-bridge/blob/8cd3467e51bea503a5761fffba36454d82f5bb70/docs/RELEASE_VERIFICATION_0.4.13_2026-10-15.md).
 The win32-x64 software gates for coordinated 0.4.14 are now complete, including
 the exact imported prebuild. Windows physical sleep validation remains deferred
 by the user and must remain marked pending in release materials. This candidate

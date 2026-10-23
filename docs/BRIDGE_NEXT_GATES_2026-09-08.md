@@ -1,18 +1,18 @@
 # Bridge 后续关口与范围
 
-当前收尾转入 [0.3.3 修复与发行交接](RELEASE_HANDOFF_2026-09-14.md)，以下保留原阶段记录。
+当前收尾转入 [0.3.3 修复与发行交接](https://github.com/mobileAiDev/ai-app-bridge/blob/8cd3467e51bea503a5761fffba36454d82f5bb70/docs/RELEASE_HANDOFF_2026-09-14.md)，以下保留原阶段记录。
 
 本轮复核依据是用户的产品目标、当前源码、[总计划](SCRIPT_INTENT_RUNTIME_CAPTURE_MASTER_PLAN.md)与已保存的真机验证。交付对象始终是 Bridge：Intent 支持日常操作并积累真实证据，Agent 据此编写 Script，Script 在固定前提下连续回归并留下本轮证据。测试脚本和业务预期仍由 Agent 编排。
 
 ## 2026-09-12 样本收敛与当前顺序
 
-0.3.0 已正式发布。当前任务按用户指示收尾 Reader 依赖升级、已观察流程的 Intent/Script 验证，以及 skill/MCP 按需说明的 0.3.2 统一补丁。Reader 的正文、目录、设置、恢复阅读和持久事件查询已有成功证据；只完成该补丁所需的打包与接入检查，不重跑原业务矩阵。详见[发布交接](RELEASE_HANDOFF_2026-09-12.md)。
+0.3.0 已正式发布。当前任务按用户指示收尾 Reader 依赖升级、已观察流程的 Intent/Script 验证，以及 skill/MCP 按需说明的 0.3.2 统一补丁。Reader 的正文、目录、设置、恢复阅读和持久事件查询已有成功证据；只完成该补丁所需的打包与接入检查，不重跑原业务矩阵。详见[发布交接](https://github.com/mobileAiDev/ai-app-bridge/blob/8cd3467e51bea503a5761fffba36454d82f5bb70/docs/RELEASE_HANDOFF_2026-09-12.md)。
 
 以下为原工程收尾裁决，业务验收边界继续保留。
 
 用户最新裁决：验收用于验证 Bridge 能力与代码；主开发停止不断扩展、重复 App 回归，先完成工程收尾，测试可交给其他 Agent。用户已授权发布，并要求所有默认入口切换到正式版 `0.3.0`。
 
-[整体收尾审查](ENGINEERING_CLOSEOUT_REVIEW_2026-09-12.md)的 E1–E5 已完成工程收尾：完整 Script result 持久读取、Flutter H5 目标绑定、Intent 动作预算、根 SPM/Android/Flutter/CLI 发行接线及公共文档均已处理。当前发行版本为 `0.3.0`，验证与包身份见[发布交接](RELEASE_HANDOFF_2026-09-12.md)。
+[整体收尾审查](ENGINEERING_CLOSEOUT_REVIEW_2026-09-12.md)的 E1–E5 已完成工程收尾：完整 Script result 持久读取、Flutter H5 目标绑定、Intent 动作预算、根 SPM/Android/Flutter/CLI 发行接线及公共文档均已处理。当前发行版本为 `0.3.0`，验证与包身份见[发布交接](https://github.com/mobileAiDev/ai-app-bridge/blob/8cd3467e51bea503a5761fffba36454d82f5bb70/docs/RELEASE_HANDOFF_2026-09-12.md)。
 
 当前发布工作将 GitHub main、npm latest/next、pub.dev 稳定版和 Android/iOS 坐标统一到 `0.3.0`，完成来源核验后交接固定业务验收。主开发不再从 E1 或基础矩阵重新开一轮；只处理后续有具体证据的 Bridge 缺陷。原四 App、现有 iOS 原生/H5/Flutter及跨设备剩余范围仍保留，不能把移交写成通过。
 

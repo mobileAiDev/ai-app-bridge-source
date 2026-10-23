@@ -37,25 +37,15 @@ CLI and MCP use the same independent local execution runtime and command contrac
 - `intent` records observation, decision, action, and evidence refs. Agents read that history and write Script themselves.
 - Android and iOS `logs` / `network` / `state` / `events` use phone-side persistent storage. `history:true` reads retained phone facts while connected; Host stores execution/observation evidence separately. Web capture is committed to the Host FactStore at ingress. Check refs, target, epoch, coverage and retention for each query.
 
-The coordinated `0.4.7` release improves execution efficiency, command composition
-and recovery. Script can call every registered Bridge command by default, including
-Intent and wrapped ADB; Intent can compose Bridge commands, Scripts and child Intents.
-Independent Script reads can run concurrently. Omitted extraction uses automatic
-complete or lossless compact output before falling back to a partial preview.
-Foreground and historical recovery diagnostics inform the agent; actual targets,
-receipts and unknown outcomes remain explicit. See the
-[release notes and measured limits](docs/RELEASE_NOTES_0.4.7_2026-10-13.md) and
-[command contract](desktop/ai-app-bridge-cli/docs/COMMAND_CONTRACT.md).
-
-The published `0.4.8` release added lossless delivery for optional fields, more
-focused Script discovery and a reusable ordinary JavaScript Web helper. That release
-aligned CLI/MCP, Android, iOS, Flutter, Web and optional Bridge executors. See its
-[release notes and measured execution results](docs/RELEASE_NOTES_0.4.8_2026-10-13.md).
+Independent Script reads can run concurrently. Responses use complete data or
+lossless compaction where possible; oversized results expose coverage and saved
+references. See the [response contract](desktop/ai-app-bridge-cli/docs/RESPONSE_EXTRACTION.md).
 
 Current source and installation examples target the coordinated `0.4.19` release.
 See the [review and acceptance scope](docs/OPTIMIZATION_EXECUTION_2026-10-15.md),
 [release changes](desktop/ai-app-bridge-cli/docs/RELEASE.md), and
 [release verification and publication status](docs/RELEASE_VERIFICATION_0.4.19_2026-10-19.md).
+Earlier release records are available through [Git history](docs/RELEASE_HISTORY.md).
 For Maven builds, repository selection and release troubleshooting, see the
 [Android publication guide](docs/ANDROID_PUBLICATION.md).
 

@@ -45,12 +45,12 @@ Codex 索引共 1,215 个文件，创建时间覆盖 2026-08-02 至 2026-10-12�
 
 | 历史问题 | 当前基线的处理与剩余边界 |
 | --- | --- |
-| 9/14 UIA 死进程重启被旧 `nodeRef` 回执审计挡住；API 25 被排除 | 0.3.5 修复原绑定读取和 API 25 支持。见 [0.3.5 交接](RELEASE_HANDOFF_0.3.5_2026-09-14.md)。本轮 `binding.warnings` 又触发同类启动事故，说明“审计记录能否让执行器不可用”这一设计仍需改。[H06][H20] |
-| 9/15 持续 UI 指纹观察占主线程 | 0.3.6 已改为默认关闭、显式限时窗口和 Flutter 按需读取。当前 `AndroidUiObserver.active` 初值仍为 false。不能沿用旧 A/B 数字指控新版持续满载；应保留默认空闲开销回归。见 [0.3.6 交接](RELEASE_HANDOFF_0.3.6_2026-09-15.md)、[观察性能评估](UI_OBSERVER_PERFORMANCE_ASSESSMENT_2026-09-15.md)。[H07] |
+| 9/14 UIA 死进程重启被旧 `nodeRef` 回执审计挡住；API 25 被排除 | 0.3.5 修复原绑定读取和 API 25 支持。见 [0.3.5 交接](https://github.com/mobileAiDev/ai-app-bridge/blob/8cd3467e51bea503a5761fffba36454d82f5bb70/docs/RELEASE_HANDOFF_0.3.5_2026-09-14.md)。本轮 `binding.warnings` 又触发同类启动事故，说明“审计记录能否让执行器不可用”这一设计仍需改。[H06][H20] |
+| 9/15 持续 UI 指纹观察占主线程 | 0.3.6 已改为默认关闭、显式限时窗口和 Flutter 按需读取。当前 `AndroidUiObserver.active` 初值仍为 false。不能沿用旧 A/B 数字指控新版持续满载；应保留默认空闲开销回归。见 [0.3.6 交接](https://github.com/mobileAiDev/ai-app-bridge/blob/8cd3467e51bea503a5761fffba36454d82f5bb70/docs/RELEASE_HANDOFF_0.3.6_2026-09-15.md)、[观察性能评估](UI_OBSERVER_PERFORMANCE_ASSESSMENT_2026-09-15.md)。[H07] |
 | Script 异常只剩 message、stderr 被丢弃；prepare 兼容性报错难懂 | 0.4.0 改善已有异常类型、源码位置、受限 stack/stderr，以及 Android prepare 的实际/要求工具链信息。当前 `script-session-channel.js` 保留 stderr，不能继续按旧描述说完全没有诊断。见 [M3 交付](IMPROVEMENT_RELEASE_V1_M3_2026-09-19.md)。[H09][H10] |
-| iOS 只读 observation 被记为 mutation 后解不开；提取 cleanup 覆盖成功结果 | 0.4.1 已修具体 marker/reconcile 及 cleanupError。见 [0.4.1 交接](RELEASE_HANDOFF_0.4.1_2026-09-19.md)。这不等于所有未知执行和恢复路径都已解决。[H08] |
-| 原 agent 消失、旧 QQ 操作 unresolved 后永久挡安装/点击 | 0.4.2 已提供公开 `device-ownership force-stop`，而且在普通 Runtime/版本检查/队列之前执行。不能说现在完全没有强停。其影响范围包括相关共享 Host 与记录中的 App，需要再提供更细的 UIA 恢复和清楚影响说明。见 [0.4.2 交接](RELEASE_HANDOFF_0.4.2_2026-10-06.md)。[H14] |
-| K2 `WM.LayoutParams` 解析失败，以及前台 mismatch 阻止绑定动作 | 0.4.5 已修解析，并把 Android 前台事实改为 advisory。当前 `android-foreground-feedback.js` 返回 observations/warnings，不决定动作准入。见 [0.4.5 交接](RELEASE_HANDOFF_0.4.5_2026-10-08.md)。现场仍可能加载旧 MCP，必须核对实际两侧版本。[H16][H17] |
+| iOS 只读 observation 被记为 mutation 后解不开；提取 cleanup 覆盖成功结果 | 0.4.1 已修具体 marker/reconcile 及 cleanupError。见 [0.4.1 交接](https://github.com/mobileAiDev/ai-app-bridge/blob/8cd3467e51bea503a5761fffba36454d82f5bb70/docs/RELEASE_HANDOFF_0.4.1_2026-09-19.md)。这不等于所有未知执行和恢复路径都已解决。[H08] |
+| 原 agent 消失、旧 QQ 操作 unresolved 后永久挡安装/点击 | 0.4.2 已提供公开 `device-ownership force-stop`，而且在普通 Runtime/版本检查/队列之前执行。不能说现在完全没有强停。其影响范围包括相关共享 Host 与记录中的 App，需要再提供更细的 UIA 恢复和清楚影响说明。见 [0.4.2 交接](https://github.com/mobileAiDev/ai-app-bridge/blob/8cd3467e51bea503a5761fffba36454d82f5bb70/docs/RELEASE_HANDOFF_0.4.2_2026-10-06.md)。[H14] |
+| K2 `WM.LayoutParams` 解析失败，以及前台 mismatch 阻止绑定动作 | 0.4.5 已修解析，并把 Android 前台事实改为 advisory。当前 `android-foreground-feedback.js` 返回 observations/warnings，不决定动作准入。见 [0.4.5 交接](https://github.com/mobileAiDev/ai-app-bridge/blob/8cd3467e51bea503a5761fffba36454d82f5bb70/docs/RELEASE_HANDOFF_0.4.5_2026-10-08.md)。现场仍可能加载旧 MCP，必须核对实际两侧版本。[H16][H17] |
 
 上述“已修”来自当前源码与明确的历史发布/验收记录，不表示本轮重新执行了对应真机测试。
 

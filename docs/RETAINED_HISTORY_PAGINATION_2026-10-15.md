@@ -1,6 +1,6 @@
 # 留存历史跨分区分页修正（2026-10-15）
 
-状态：修正已随公开 0.4.16 发布。本机公共 CLI 和默认 Runtime 已升级，原默认库的五页、401 个操作 ID 及原 recovery 回读通过，没有清理历史或重放动作。下文保留发布前的候选验证边界；原始 0.4.15 公开包仍有该误报。完整渠道及实际 MCP 连接状态见 [0.4.16 发布核验](RELEASE_VERIFICATION_0.4.16_2026-10-15.md)。
+状态：修正已随公开 0.4.16 发布。本机公共 CLI 和默认 Runtime 已升级，原默认库的五页、401 个操作 ID 及原 recovery 回读通过，没有清理历史或重放动作。下文保留发布前的候选验证边界；原始 0.4.15 公开包仍有该误报。完整渠道及实际 MCP 连接状态见 [0.4.16 发布核验](https://github.com/mobileAiDev/ai-app-bridge/blob/8cd3467e51bea503a5761fffba36454d82f5bb70/docs/RELEASE_VERIFICATION_0.4.16_2026-10-15.md)。
 
 0.4.15 已排除无关 network 分区对证据查询的影响，但未解决 action/ui 留存起点不同的情况。当前真实旧库中，ui 从 globalSeq 27354 开始保留，action 从 41268 开始保留。fresh inventory 的第一内部页只读到 32660，下一页携带的混合分区游标便因 action 的旧留存起点被拒绝。读取期间没有新淘汰，首 1000 帧的 CRC、commit、JSON 均有效。这是证据层 fresh retained-history 扫描方式的缺陷，不能称 0.4.15 已完整修复。
 

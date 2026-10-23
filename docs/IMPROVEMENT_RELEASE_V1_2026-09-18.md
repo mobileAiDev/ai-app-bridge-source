@@ -1,6 +1,6 @@
 # AI App Bridge 改善版本 V1：整体实施与验收方案
 
-> 本文保留冻结时的方案与基线。实施与终审见 [M4 验收记录](IMPROVEMENT_RELEASE_V1_M4_2026-09-19.md)；0.4.0 已公开发布，最终渠道与依赖升级结果见 [发布交付记录](RELEASE_HANDOFF_0.4.0_2026-09-19.md)。
+> 本文保留冻结时的方案与基线。实施与终审见 [M4 验收记录](IMPROVEMENT_RELEASE_V1_M4_2026-09-19.md)；0.4.0 已公开发布，最终渠道与依赖升级结果见 [发布交付记录](https://github.com/mobileAiDev/ai-app-bridge/blob/8cd3467e51bea503a5761fffba36454d82f5bb70/docs/RELEASE_HANDOFF_0.4.0_2026-09-19.md)。
 
 更新：2026-09-19。版本：第 6 版（M0 确认后的实施基线）。第 5 版外部复核及代表样例已复查，必要字段和引导修正见第 10.2 节；M0 轻量接口确认完成，可以按工作包开始实施。真实 tools/list、完整响应族、持久化和最大输入性能随 M2 正式实现验证，发布前确认限额。新版本尚未实现或验收。文件名保持不变，历史评估链接继续有效。
 
@@ -264,7 +264,7 @@ A09 另明确覆盖至少 3 个并行 MCP 提取请求：受控保持 2 个 work
 - **S5**：[stderr 处理](/Users/macbook/Documents/CompanyProject/ai-app-bridge/desktop/ai-app-bridge-cli/bin/script/script-session-channel.js:16)、[Node runner](/Users/macbook/Documents/CompanyProject/ai-app-bridge/desktop/ai-app-bridge-cli/bin/script/node-runtime-adapter.js)、[Python SDK](/Users/macbook/Documents/CompanyProject/ai-app-bridge/desktop/ai-app-bridge-cli/bin/script/script-sdk.py:147)、[scriptError](/Users/macbook/Documents/CompanyProject/ai-app-bridge/desktop/ai-app-bridge-cli/bin/script/script-errors.js:17)。本轮复核：stderr 丢弃；Node 只传 `error.message`，Python 只传 `str(error)`；`scriptError` 辅助函数本身不包含 message，但上游验证/部分调用会补充 message，不能推论所有公开错误都没有说明。
 - **S6**：[付款码 QA 核查](/Users/macbook/Documents/CompanyProject/pos-android/app/build/outputs/pay-voice-edq-20260917-is/review.md:16)。第 1 版读取报告；合成反例由该报告记录，未重新操作支付或运行真机测试。
 - **S7**：第 1 版已读取 Codex 任务"解决 Instrumentation SDK 兼容问题"（01a0a83e-efcb-7691-a773-b73175061a98）；另见当前[执行器支持范围](/Users/macbook/Documents/CompanyProject/ai-app-bridge/desktop/ai-app-bridge-cli/docs/OPTIONAL_EXECUTORS.md:92)和[准备实现](/Users/macbook/Documents/CompanyProject/ai-app-bridge/desktop/ai-app-bridge-cli/bin/executors/preparation.js)。POS 冲突属于历史实际案例，未重跑构建。
-- **S8**：[0.3.8 发布交接](/Users/macbook/Documents/CompanyProject/ai-app-bridge/docs/RELEASE_HANDOFF_0.3.8_2026-09-15.md)。旧 MCP、新 CLI 和后续消费项目补齐是历史记录，不代表当前连接仍然如此。
+- **S8**：[0.3.8 发布交接](https://github.com/mobileAiDev/ai-app-bridge/blob/8cd3467e51bea503a5761fffba36454d82f5bb70/docs/RELEASE_HANDOFF_0.3.8_2026-09-15.md)。旧 MCP、新 CLI 和后续消费项目补齐是历史记录，不代表当前连接仍然如此。
 - **S9**：[UI 观察性能记录](/Users/macbook/Documents/CompanyProject/ai-app-bridge/docs/UI_OBSERVER_PERFORMANCE_ASSESSMENT_2026-09-15.md)。既有受控场景结果不外推成所有低端设备的耗时保证。
 - **S10**：[OpenAI 官方 MCP 调用说明](https://developers.openai.com/api/docs/guides/tools-connectors-mcp#step-2-calling-tools)。工具输出进入上下文的机制；客户端另外的外置/裁剪行为仍需逐客户端验证。
 - **S11**：[共享 evidence store](/Users/macbook/Documents/CompanyProject/ai-app-bridge/desktop/ai-app-bridge-cli/bin/shared-kernel/evidence-store.js)、[Script 持久化结果](/Users/macbook/Documents/CompanyProject/ai-app-bridge/desktop/ai-app-bridge-cli/bin/script/script-result.js)、[归档合同](/Users/macbook/Documents/CompanyProject/ai-app-bridge/desktop/ai-app-bridge-cli/docs/EVIDENCE_ARCHIVE.md)。namespace 硬编码为 script/intent；可以复用基础设施，但普通命令响应级快照的 ref/checksum/读取入口不是已实现能力。

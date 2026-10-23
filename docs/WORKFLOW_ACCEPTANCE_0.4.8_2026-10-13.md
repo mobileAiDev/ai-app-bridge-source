@@ -135,7 +135,7 @@ Reusable runners are in `desktop/ai-app-bridge-cli/scripts/validation/`:
 `run-concurrent-duplicate.js`. Isolated facts, Runtime and server data are
 required to preserve the run's identity and avoid unrelated app state.
 
-See [release verification](RELEASE_VERIFICATION_0.4.8_2026-10-13.md) for public
+See [release verification](https://github.com/mobileAiDev/ai-app-bridge/blob/8cd3467e51bea503a5761fffba36454d82f5bb70/docs/RELEASE_VERIFICATION_0.4.8_2026-10-13.md) for public
 artifacts, the current connected client and consumer upgrades, and the
 [validation history](WORKFLOW_PERFORMANCE_0.4.8_CANDIDATE_2026-10-13.md) for
 retained earlier candidates and timing boundaries.

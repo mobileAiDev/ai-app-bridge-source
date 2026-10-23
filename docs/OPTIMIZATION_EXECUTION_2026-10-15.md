@@ -131,7 +131,7 @@ P13合批、P09缓存协议、W02完整连接并发、O10通用探索导出和R0
 0.4.11 的工作租约续期、worker 退出状态及 WDA 指引修复由 0.4.13 统一交付。
 0.4.13 将 Maven 打包发布与测试/Lint 生命周期分开；公共构建首次成功，八模块
 16 个公开产物已核验。npm/Pub/SwiftPM/GitHub、本机 CLI/实际 Codex MCP 以及
-四项目依赖和构建均已完成，详见[发布验收记录](RELEASE_VERIFICATION_0.4.13_2026-10-15.md)。
+四项目依赖和构建均已完成，详见[发布验收记录](https://github.com/mobileAiDev/ai-app-bridge/blob/8cd3467e51bea503a5761fffba36454d82f5bb70/docs/RELEASE_VERIFICATION_0.4.13_2026-10-15.md)。
 本次没有新增整体提速数字，也没有改写旧版本的测试失败。
 
 0.4.13 发布升级完成时，Windows 正常 CLI 的原生 FactStore 与 Host 支持尚未
@@ -142,7 +142,7 @@ P13合批、P09缓存协议、W02完整连接并发、O10通用探索导出和R0
 一致。已有 Intel Mac/Linux 三目标各 369 项共享 Host 检查通过，本轮没有新增
 这两个平台。Windows 实机显示/休眠仍待后补。详见
 [Windows 验证](WINDOWS_HOST_VALIDATION_2026-10-15.md)及
-[0.4.14 发布进度](RELEASE_VERIFICATION_0.4.14_2026-10-15.md)。
+[0.4.14 发布进度](https://github.com/mobileAiDev/ai-app-bridge/blob/8cd3467e51bea503a5761fffba36454d82f5bb70/docs/RELEASE_VERIFICATION_0.4.14_2026-10-15.md)。
 
 Swift/Flutter 两组错误测试前提的修正已进入候选源码，分别保留接受记录、持久化
 序号与实际触摸阶段断言；本轮两个套件各通过 82 项。SDK 新私有平台头的最终
@@ -162,7 +162,7 @@ Swift/Flutter 两组错误测试前提的修正已进入候选源码，分别保
 无关 network 分区的淘汰导致 cursor_expired。候选只限定上层证据读取范围，
 165 项相关回归及独立审核通过；实际证据缺失、游标签名和归档一致性检查保留。
 原生实现及前述延期实验不变。本版完成状态见
-[0.4.15 发布进度](RELEASE_VERIFICATION_0.4.15_2026-10-15.md)。
+[0.4.15 发布进度](https://github.com/mobileAiDev/ai-app-bridge/blob/8cd3467e51bea503a5761fffba36454d82f5bb70/docs/RELEASE_VERIFICATION_0.4.15_2026-10-15.md)。
 
 ## 0.4.15 交付与 0.4.16 留存历史修正
 
@@ -183,4 +183,4 @@ MCP 重连后报告 0.4.16、compatible:true，五页 401 个原操作、原 rec
 JS/Python 实际调用均通过，发布与本机升级门槛已收尾。
 
 本次只收束已证实的读取缺陷，前述后置研究仍保留各自裁决与证据范围。
-实际状态见 [0.4.16 发布核验](RELEASE_VERIFICATION_0.4.16_2026-10-15.md)。
+实际状态见 [0.4.16 发布核验](https://github.com/mobileAiDev/ai-app-bridge/blob/8cd3467e51bea503a5761fffba36454d82f5bb70/docs/RELEASE_VERIFICATION_0.4.16_2026-10-15.md)。

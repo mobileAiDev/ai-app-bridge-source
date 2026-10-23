@@ -2,7 +2,10 @@
 
 This sample uses upstream commit `c78d229dac2b836eaeeb7137c0852f54b10b2a7b`,
 identified by `source.json` (3.6.0 development, before the libkiwix 14 update).
-The upstream archive and license remain intact under ignored `upstream/`.
+The pinned source archive includes its upstream license. Its integrated working
+copy belongs under ignored `upstream/` and is not part of a clean checkout.
+Restore the archived local copy, or prepare the pinned source from `source.json`
+with `integrate.py`, before building this sample.
 This revision uses native SwiftUI APIs and CoreKiwix 13.1.0-4. It avoids the
 Swift 6.4 compiler crash in 3.4.0's Backports dependency and has no Apple Pay,
 push, multicast or App Group entitlement. Reading features remain unchanged.

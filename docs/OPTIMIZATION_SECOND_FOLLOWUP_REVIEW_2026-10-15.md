@@ -4,7 +4,7 @@
 
 **最需要修正的结论有三处：profile 并非只改测试 App 构建就能使用当前 SDK；耗时拆分存在包含关系，不能用于计算工具剩余时间；后半段多数方向只是当前工作负载不值得优先做，并未被证明普遍无用。**
 
-本轮是在仓库 `57a5ab3` / 已发布 0.4.9 基础上，复算已有原始证据并核对实现和官方渲染语义。完成的是审查与实验方案；没有把复算叫作新的设备 A/B，也没有把下列候选合入产品。0.4.9 的发布状态以[发布核验](RELEASE_VERIFICATION_0.4.9_2026-10-14.md)为准。
+本轮是在仓库 `57a5ab3` / 已发布 0.4.9 基础上，复算已有原始证据并核对实现和官方渲染语义。完成的是审查与实验方案；没有把复算叫作新的设备 A/B，也没有把下列候选合入产品。0.4.9 的发布状态以[发布核验](https://github.com/mobileAiDev/ai-app-bridge/blob/8cd3467e51bea503a5761fffba36454d82f5bb70/docs/RELEASE_VERIFICATION_0.4.9_2026-10-14.md)为准。
 
 **证据与复算口径**
 
@@ -12,7 +12,7 @@
 - 逐条读取 `summary.json`、`result.json` 和 `storage.*.jsonl`，以 seed 和延迟配对。保留慢样本和所有采集结果，不用扣除 Flutter 时间后的数字替代实测总时间。
 - 另复算 C01 profile、E06 并行、动画、快照、DOM 成本、编码、21 条 Memos 语料、47 个增量观察和 O10 导出原型的原始结果。
 - [可复跑的复算程序](/Users/macbook/Documents/CompanyProject/ai-app-bridge-release-evidence/proposal-review-followup-2026-10-15/review_metrics.py)与[复算结果及输入 SHA-256](/Users/macbook/Documents/CompanyProject/ai-app-bridge-release-evidence/proposal-review-followup-2026-10-15/review-metrics.json)。程序只读取冻结文件，写入自己的结果目录，不访问设备、服务端或共享 Runtime。
-- 当前交付能力核对[最终安装包验收](RELEASE_CANDIDATE_AUDIT_2026-10-14.md)、公开命令注册表、Flutter 初始化和 ownership/Script 持久化路径；不把旧原型当成已发布能力。
+- 当前交付能力核对[最终安装包验收](https://github.com/mobileAiDev/ai-app-bridge/blob/8cd3467e51bea503a5761fffba36454d82f5bb70/docs/RELEASE_CANDIDATE_AUDIT_2026-10-14.md)、公开命令注册表、Flutter 初始化和 ownership/Script 持久化路径；不把旧原型当成已发布能力。
 
 **一、计时、噪声与归因：R01–R10**
 

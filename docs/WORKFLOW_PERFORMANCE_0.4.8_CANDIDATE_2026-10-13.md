@@ -2,7 +2,7 @@
 
 Status: the final coordinated **0.4.8 artifacts are published**. The installed
 CLI and the reconnected Codex MCP now use 0.4.8; the live Runtime reports
-`compatible:true`. See the [release closeout](RELEASE_VERIFICATION_0.4.8_2026-10-13.md)
+`compatible:true`. See the [release closeout](https://github.com/mobileAiDev/ai-app-bridge/blob/8cd3467e51bea503a5761fffba36454d82f5bb70/docs/RELEASE_VERIFICATION_0.4.8_2026-10-13.md)
 for public default tags and integration status. The comparisons below retain
 their actual historical versions; published 0.4.7 bytes have not been replaced.
 The [complete-workflow closeout](WORKFLOW_ACCEPTANCE_0.4.8_2026-10-13.md)
@@ -274,5 +274,5 @@ identity evidence, not a new controlled speed comparison
 (`N/coordinated-android-0.4.8/emulator-final`).
 
 Publication and local/consumer integration are recorded in the
-[release closeout](RELEASE_VERIFICATION_0.4.8_2026-10-13.md). iOS device acceptance
+[release closeout](https://github.com/mobileAiDev/ai-app-bridge/blob/8cd3467e51bea503a5761fffba36454d82f5bb70/docs/RELEASE_VERIFICATION_0.4.8_2026-10-13.md). iOS device acceptance
 remains unavailable and is not implied by compilation or Host tests.

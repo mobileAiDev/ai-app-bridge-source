@@ -1,6 +1,6 @@
 # Android 公共 Maven 发布
 
-本项目当前由 JitPack 从不可变 Git tag 构建并发布标准 Maven 制品。本文固定发布方法与故障判断；各渠道和设备验收进度见[版本发布记录](RELEASE_VERIFICATION_0.4.15_2026-10-15.md)。
+本项目当前由 JitPack 从不可变 Git tag 构建并发布标准 Maven 制品。本文固定发布方法与故障判断；各渠道和设备验收进度见[版本发布记录](RELEASE_VERIFICATION_0.4.19_2026-10-19.md)。
 
 ## 构建依赖从哪里下载
 

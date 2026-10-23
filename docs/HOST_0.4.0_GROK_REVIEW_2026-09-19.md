@@ -2,7 +2,7 @@
 
 2026-09-19。审核基线为 `447b2a2`，修复在 `codex/host-040-audit-fixes`。
 结论：两个真实缺陷，其中 iOS 的归因需要修正；第三项符合现有合同。
-修复现已随统一 0.4.1 对外发布，见 [0.4.1 交付记录](RELEASE_HANDOFF_0.4.1_2026-09-19.md)。
+修复现已随统一 0.4.1 对外发布，见 [0.4.1 交付记录](https://github.com/mobileAiDev/ai-app-bridge/blob/8cd3467e51bea503a5761fffba36454d82f5bb70/docs/RELEASE_HANDOFF_0.4.1_2026-09-19.md)。
 旧 npm 0.4.0 归档保持不变；以下保留发布前复核的过程与证据。
 
 ## 1. iOS 观察控制留下无法恢复的 ownership：成立，P1
