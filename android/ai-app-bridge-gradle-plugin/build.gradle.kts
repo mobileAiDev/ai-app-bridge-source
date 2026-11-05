@@ -18,7 +18,7 @@ group = if (
 } else {
     "io.github.mobileaidev.aiappbridge"
 }
-version = jitpackVersion ?: "0.4.19"
+version = jitpackVersion ?: "0.4.20-binary.2"
 
 java {
     sourceCompatibility = JavaVersion.VERSION_1_8
