@@ -2,7 +2,7 @@
 
 研发仓库为 `mobileAiDev/ai-app-bridge-source`，公开制品仓库继续使用 `mobileAiDev/ai-app-bridge`。Android 坐标、npm 包名、pub 包名和 SwiftPM 仓库地址保持原有身份。
 
-本地源码 checkout 的 `source` remote 指向私有仓库，`remote.pushDefault=source`。公开操作必须显式指定公开仓库，并且从生成的制品目录执行。
+本地源码 checkout 的 `origin` 和 `source` remote 都指向私有仓库，`remote.pushDefault=source`。公开操作必须显式指定公开仓库，并且从生成的制品目录执行。不要从研发 checkout 向公开仓库推送分支或 Tag。
 
 ## 构建候选
 
@@ -33,18 +33,24 @@ Flutter 的发布预检应在 Git 忽略规则之外的独立临时目录中解�
 
 ## 组装并发布
 
-`publishing/assemble.py` 接收已验证的 Android 导出、npm CI 目录、iOS CI 目录和 Flutter 导出，生成公开树。树中包含 26 个 Maven 文件、5 个生态归档、Swift 接口层、接入说明、安装器和校验清单。
+`publishing/assemble.py` 接收已验证的 Android 导出、npm CI 目录、iOS CI 目录和 Flutter 导出，生成公开树。树中包含 26 个 Maven 文件、5 个生态归档、Swift 接口层、安装器和校验清单，共 41 个文件，不生成 README。安装包内部保留使用说明、完整 Skill、许可证和生态必需代码。
 
 公开树与研发仓库分开提交。首次迁移使用独立根提交，后续制品版本在公开制品分支上正常追加提交。每个版本使用新的固定 Tag，GitHub Release 附件直接取自这棵树。SwiftPM URL 必须与该 Tag 的 XCFramework 附件一致。
 
-npm 预览版本使用 `--tag distribution` 发布冻结的 `.tgz`。pub 使用相同的 prerelease 版本发布两个包。当前版本发布需要的 GitHub/npm/pub 账号认证在执行环境完成；npm 可由 CLI 触发浏览器 Passkey 验证。
+npm 预览版本使用 `--tag distribution`，稳定版使用 `--tag latest`，发布冻结的 `.tgz`。pub 的两个包使用同一协调版本。当前版本发布需要的 GitHub/npm/pub 账号认证在执行环境完成；npm 可由 CLI 触发浏览器 Passkey 验证。
 
 发布后运行 `verify-hosted.py` 的 `github`、`npm` 和 `flutter` 三种模式，匿名下载并比较制品。npm/GitHub 归档要求字节相同，pub 归档要求全部文件内容相同并匹配服务器 SHA-256。运行 Android 的 `verify-public.py` 核对 JitPack 实际 POM、Gradle 元数据和源码包不存在，再编译真实 JitPack 消费者。
 
 仓库和包索引可能在上传成功后延迟数分钟。以匿名下载、正常版本解析及全新消费者安装作为完成依据，不重复发布同一版本。
 
-## 当前迁移约束
+## 历史隔离与旧制品保留
 
-旧公开分支、Tag、Release 和历史全部保留。其删除由仓库所有者在稳定后自行决定。当前回退只需把公开仓库默认分支切回原来的 `main`；现有稳定依赖仍使用 `0.4.19`。已发布的预览包和外部缓存可能继续存在。
+2026-11-05 发布稳定版 `0.4.20` 后，按所有者授权在原地址重建公开制品仓库。旧仓库改名为私有的 `mobileAiDev/ai-app-bridge-history-20261105` 并归档；完整研发仓库仍为 `mobileAiDev/ai-app-bridge-source`。这不是两个仓库的身份对调。
 
-实际迁移证据与恢复指针见 `docs/MULTIPLATFORM_PRIVATE_SOURCE_MIGRATION_2026-11-05.md`。
+仅强推孤立分支不足以隔离原仓库：归档未合并 PR、关闭 PR 功能后，匿名 Git 协议仍会列出旧 `refs/pull/*`，Activity 也会留下旧提交号。同名重建后，应匿名核对旧 PR、旧提交、raw 源码链接和 Git 引用，不能仅依据管理员界面判断。
+
+新公开仓库的 `main` 从制品根提交开始。旧的 GitHub 二进制附件保留原字节和下载路径；对应历史 Tag 指向不含源码的附件索引。两个已发布实验版本保留制品内容，以新的无 README 根提交承载。纯源码 Tag、无制品附件的旧 Release、旧 Actions 记录不进入新仓库。
+
+npm、pub、JitPack 已发布包不删除、不重发，不清理其缓存。历史 Git 源码 Tag/SHA 不再作为公开源码接入入口；旧包平台上的内容和用户已下载副本不属于 GitHub 仓库历史清理范围。
+
+完整稳定版证据见 `docs/STABLE_0_4_20_PUBLIC_HISTORY_CLEANUP_2026-11-05.md`，初次预览迁移记录见 `docs/MULTIPLATFORM_PRIVATE_SOURCE_MIGRATION_2026-11-05.md`。
