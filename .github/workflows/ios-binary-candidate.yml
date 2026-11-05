@@ -1,0 +1,30 @@
+name: iOS binary candidate
+
+"on":
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  candidate:
+    if: github.event.repository.private && github.repository == 'mobileAiDev/ai-app-bridge-source'
+    runs-on: macos-15
+    timeout-minutes: 35
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_16.0.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - name: Test the iOS source
+        run: swift test --package-path ios/ai-app-bridge-ios
+      - name: Build the binary runtime
+        run: python3 publishing/ios/build.py --output build/ios-binary-candidate
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ios-binary-candidate-${{ github.sha }}
+          path: |
+            build/ios-binary-candidate/AiAppBridgeIOSRuntime.xcframework.zip
+            build/ios-binary-candidate/manifest.json
+            build/ios-binary-candidate/*.log
+          if-no-files-found: error
+          retention-days: 30
