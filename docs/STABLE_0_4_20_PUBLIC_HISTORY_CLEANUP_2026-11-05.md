@@ -16,7 +16,7 @@
 
 源码构建提交为 `e0ce67e334694c90b9cd8c3ee5faa5f7eddbebcf`，私有源码 Tag 为 `0.4.20`。该提交包含原公开 main、原本地 dev 的完整祖先历史，共 221 个提交。原本地 main/dev 和 3 份 stash 未改动；3 份 stash 仍有私有归档分支。
 
-新公开 `main` 和 `0.4.20` 指向 `073695c4b3368a5ccb8f4277d33ed26a4a8d55fc`：无父提交，41 个制品/元数据文件，无 README。为保留旧附件下载，14 个历史 Tag 指向无源码的三文件附件索引根提交。两个实验版本另有独立的无 README 制品根提交。匿名镜像克隆中只有 4 个无父提交，main 历史长度为 1，没有 PR 引用或研发源码目录。
+新公开 `main` 和 `0.4.20` 指向 `073695c4b3368a5ccb8f4277d33ed26a4a8d55fc`：无父提交，41 个制品/元数据文件，无 README。为保留旧制品附件下载，14 个历史 Tag 指向无源码的三文件附件索引根提交 `e1ef9b780999d6c5ae8e35975fb0f4f793aa45fb`。两个实验版本另有独立的无 README 制品根提交。匿名镜像克隆中只有 4 个无父提交，main 历史长度为 1，没有 PR 引用或研发源码目录。
 
 本地源码 checkout 的 origin/source 都指向私有源码仓库，默认 push remote 为 source。公开发布使用生成的制品 checkout 和显式公开仓库地址。
 
@@ -27,7 +27,8 @@
 - CLI/Web：冻结的 CI tarball 发布为 npm `latest=0.4.20`；匿名下载与候选字节一致。五平台验证涵盖 Linux x64/arm64、macOS x64/arm64、Windows x64；Web 测试使用真实 npm 安装包。
 - iOS：Xcode 16.0 构建 XCFramework。真实 GitHub SwiftPM 接入通过设备/模拟器 Debug 与 Release 构建，运行时校验及消费者 DEBUG 激活开关通过。
 - Flutter：两个 pub 包均为 `0.4.20`，发布预检零警告。5 种 Android 构建验证 SDK 开关，两种 iOS 接入各通过模拟器 Debug、设备 Release；pub 匿名下载的全部文件内容与候选一致。
-- GitHub Release 附件迁移以 SHA-256、大小和最终下载 URL 核对；只使用即时传输所需的临时文件，传输完成即删除，不创建附件备份。
+- GitHub Release 附件迁移以 SHA-256、大小和最终下载 URL 核对；只使用即时传输所需的临时文件，传输完成即删除，不创建附件备份。附件内容审计发现 14 个历史 CLI GitHub 镜像包包含 native C 实现或 `PowerLease.java` 等研发源码，按所有者要求删除了这些 GitHub 镜像，匿名下载均返回 404；历史索引中的对应链接也已删除。
+- 最终保留 16 个 Release、40 个附件。所有保留附件均经匿名下载验证，与迁移前字节及下载路径一致；稳定版 `0.4.20` 为 latest。旧 CLI 包在 npm 上仍可按原版本安装，GitHub 镜像清理没有修改 npm 存量包。
 - 旧 JitPack `0.4.19` AAR/JAR 在清理前后核对，字节一致。旧 npm/pub/JitPack 发布及其 dist-tag/缓存没有删除或重发；本次新增稳定版按正常流程更新 npm latest。
 
 ## 本机与消费者
@@ -49,8 +50,11 @@ Courier 的声明已更新，但其既有 MobSDK Maven 主机在直接及代理�
 | `ios-public-consumer/`、`flutter-*/report.json` | 原生 iOS、Flutter 各构建模式 |
 | `hosted-npm/`、`hosted-flutter/`、`hosted-github/` | 发布渠道匿名下载校验 |
 | `repository-cutover.json`、`release-transfer.json` | 仓库身份切换和附件逐项传输校验 |
+| `all-cli-payload-audit.json`、`final-attachment-audit.json`、`final-release-audit.json` | 14 个含研发源码的历史 CLI GitHub 镜像已删除，40 个保留附件字节与路径验证通过 |
 | `rebuilt-anonymous-source-audit.json` | 旧 PR、旧提交、raw 源码和私有归档匿名访问结果 |
 | `rebuilt-git-audit.json`、`rebuilt-activity-audit.json` | 新仓库完整 Git 引用/树与 Activity 检查 |
+| `old-commit-page-audit.json` | 8 个已知旧源码/PR/制品提交网页均返回 404 |
+| `jitpack-after-rebuild/`、`ios-after-rebuild/`、`github-after-rebuild/`、`existing-dependencies-after-rebuild.json` | 同名重建后重复验证 JitPack、SwiftPM、稳定版附件和旧 JitPack 二进制 |
 | `local-setup-check.json`、`local-mcp-check.json` | 本地 MCP、Skill 和安装版本 |
 | `consumer-update-results.json`、`project-dependency-verification.json` | 15 处精确改动及项目验收边界 |
 
