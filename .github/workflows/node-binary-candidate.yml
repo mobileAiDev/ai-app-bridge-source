@@ -1,0 +1,74 @@
+name: Node distribution candidate
+
+"on":
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.event.repository.private && github.repository == 'mobileAiDev/ai-app-bridge-source'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 26.3.0
+      - run: npm ci --prefix desktop/ai-app-bridge-cli --ignore-scripts --no-audit --no-fund
+      - run: npm ci --prefix publishing --no-audit --no-fund
+      - name: Build the npm artifacts
+        run: |
+          node publishing/npm/export.mjs --kind cli --output build/node-candidate/cli
+          node publishing/npm/export.mjs --kind web --output build/node-candidate/web
+      - name: Verify the Linux x64 package
+        run: |
+          node desktop/ai-app-bridge-cli/scripts/validation/verify-package.js \
+            "$PWD/build/node-candidate/linux-x64" "$PWD"/build/node-candidate/cli/*.tgz
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: node-candidate
+          path: |
+            build/node-candidate/cli/*.tgz
+            build/node-candidate/cli/manifest.json
+            build/node-candidate/web/*.tgz
+            build/node-candidate/web/manifest.json
+            build/node-candidate/linux-x64/report.json
+          if-no-files-found: error
+          retention-days: 30
+  consumers:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, ubuntu-24.04-arm, windows-2025]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 26.3.0
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: node-candidate
+          path: build/node-candidate
+      - run: npm ci --prefix desktop/ai-app-bridge-cli --ignore-scripts --no-audit --no-fund
+      - name: Verify the installed package
+        run: |
+          npm --prefix desktop/ai-app-bridge-cli run verify:windows -- \
+            "$PWD/build/node-candidate/consumer" "$PWD"/build/node-candidate/cli/*.tgz
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: node-consumer-${{ matrix.runner }}
+          path: |
+            build/node-candidate/consumer/report.json
+            build/node-candidate/consumer/*.log
+            build/node-candidate/consumer/npm-commands.json
+          if-no-files-found: error
+          retention-days: 30

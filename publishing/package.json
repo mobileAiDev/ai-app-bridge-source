@@ -1,0 +1,7 @@
+{
+  "name": "ai-app-bridge-release-tools",
+  "private": true,
+  "devDependencies": {
+    "esbuild": "0.28.2"
+  }
+}

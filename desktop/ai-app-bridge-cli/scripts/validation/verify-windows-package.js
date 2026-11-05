@@ -32,7 +32,7 @@ function hashDirectory(directory) {
   return files;
 }
 
-async function main(directory) {
+async function main(directory, candidateTarball) {
   if (typeof directory !== 'string' || !directory.trim()) throw new Error('Usage: npm run verify:windows -- /path/to/new-evidence-directory');
   const npm = process.env.npm_execpath;
   if (!npm || !fs.statSync(npm).isFile()) throw new Error('Run through npm run verify:windows so npm_execpath identifies npm-cli.js.');
@@ -107,11 +107,20 @@ async function main(directory) {
   };
   try {
     const denied = createBuildToolDenial(path.join(out, 'denied-build-tools'), env);
-    const packed = JSON.parse(npmRun('pack', ['pack', '--json', '--pack-destination', out], source, env))[0];
+    let packageSource = source;
+    if (candidateTarball) {
+      packageSource = path.join(out, 'expected-package');
+      fs.mkdirSync(packageSource);
+      execFileSync('tar', ['-xzf', path.resolve(candidateTarball), '-C', packageSource, '--strip-components=1']);
+    }
+    const packArguments = candidateTarball
+      ? ['pack', '--dry-run', '--ignore-scripts', '--json']
+      : ['pack', '--json', '--pack-destination', out];
+    const packed = JSON.parse(npmRun('pack', packArguments, packageSource, env))[0];
     write('pack.json', packed);
-    const tarball = path.join(out, packed.filename);
+    const tarball = candidateTarball ? path.resolve(candidateTarball) : path.join(out, packed.filename);
     report.package = { name: packed.name, version: packed.version, tarball, sha256: sha256(tarball), integrity: packed.integrity };
-    const expectedFiles = packed.files.map(entry => ({ path: entry.path, bytes: entry.size, sha256: sha256(path.join(source, entry.path)) }));
+    const expectedFiles = packed.files.map(entry => ({ path: entry.path, bytes: entry.size, sha256: sha256(path.join(packageSource, entry.path)) }));
     write('expected-files.json', expectedFiles);
     const install = path.join(out, 'installed package 中文');
     fs.mkdirSync(install);
@@ -135,7 +144,7 @@ async function main(directory) {
     { cwd: installed, env, encoding: 'utf8' }));
     assert(native.path.startsWith(fs.realpathSync(installed) + path.sep), native.path);
     assert.equal(sha256(native.path), native.sha256);
-    const sourceNative = path.join(source, 'node_modules/@mobileaidev/segmented-fact-store-native');
+    const sourceNative = path.join(packageSource, 'node_modules/@mobileaidev/segmented-fact-store-native');
     const currentManifest = JSON.parse(fs.readFileSync(path.join(sourceNative, 'prebuilds/manifest.json')));
     assert.equal(native.sha256, currentManifest.artifacts[native.target].sha256);
     assert.equal(native.sha256, sha256(path.join(sourceNative, 'prebuilds', native.target, 'segmented_fact_store.node')));
@@ -310,5 +319,5 @@ async function main(directory) {
   return report;
 }
 
-if (require.main === module) main(process.argv[2]).catch(error => { process.stderr.write((error.stack || error) + '\n'); process.exitCode = 1; });
+if (require.main === module) main(process.argv[2], process.argv[3]).catch(error => { process.stderr.write((error.stack || error) + '\n'); process.exitCode = 1; });
 module.exports = { main };

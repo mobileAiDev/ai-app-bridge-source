@@ -12,7 +12,7 @@ const { createMcpClient, payloadOf, replyOf } = require('./mcp-jsonrpc-client');
 const { createUiaRuntimeFixture } = require('../../test-support/uia-runtime-fixture');
 const { runCli } = require('../../test-support/cli-client');
 
-async function main(directory) {
+async function main(directory, candidateTarball) {
   if (typeof directory !== 'string' || !directory.trim()) throw new Error('Usage: npm run verify:package -- /absolute/path/to/new-evidence-directory');
   const out = path.resolve(directory);
   fs.mkdirSync(out); // Refuse to overwrite a previous validation run.
@@ -28,9 +28,11 @@ async function main(directory) {
     AI_APP_BRIDGE_DEVICE_OWNERSHIP_DIR: path.join(out, 'ownership') };
   const cleanEnv = { ...env, PATH: `${unavailable}${path.delimiter}${process.env.PATH}`, AI_APP_BRIDGE_PYTHON: path.join(unavailable, 'python3'),
     CC: path.join(unavailable, 'cc'), CXX: path.join(unavailable, 'c++') };
-  const packed = JSON.parse(execFileSync('npm', ['pack', '--json', '--pack-destination', out], { cwd: source, env, encoding: 'utf8' }))[0];
+  const packed = candidateTarball
+    ? { filename: path.basename(candidateTarball), source: 'prebuilt-distribution' }
+    : JSON.parse(execFileSync('npm', ['pack', '--json', '--pack-destination', out], { cwd: source, env, encoding: 'utf8' }))[0];
   write('pack.json', packed);
-  const tarball = path.join(out, packed.filename);
+  const tarball = candidateTarball ? path.resolve(candidateTarball) : path.join(out, packed.filename);
   const install = path.join(out, 'clean-install'); fs.mkdirSync(install);
   fs.writeFileSync(path.join(install, 'package.json'), JSON.stringify({ name: 'aab-package-validation', private: true }) + '\n');
   const log = fs.openSync(path.join(out, 'install.log'), 'w');
@@ -271,7 +273,7 @@ if (call.args.includes('logcat')) process.stdout.write('10-12 09:00:00.001  123 
   process.stdout.write(JSON.stringify(report, null, 2) + '\n');
 }
 
-if (require.main === module) main(process.argv[2]).catch(error => { process.stderr.write(`${error.stack || error}\n`); process.exitCode = 1; });
+if (require.main === module) main(process.argv[2], process.argv[3]).catch(error => { process.stderr.write(`${error.stack || error}\n`); process.exitCode = 1; });
 module.exports = { main };
 
 async function verifyNpx({ out, tarball, env }) {
