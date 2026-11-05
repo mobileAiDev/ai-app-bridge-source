@@ -1,3 +1,8 @@
+## 0.4.20
+
+- Stable artifact distribution with private development sources.
+- Preserve the existing integration and execution interfaces.
+
 ## 0.4.20-distribution.1
 
 - Coordinated distribution preview for the optional Flutter test executor.

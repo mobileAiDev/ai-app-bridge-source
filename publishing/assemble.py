@@ -75,8 +75,6 @@ def main():
         }
     }
     (output / "distribution.json").write_text(json.dumps(manifest, indent=2) + "\n")
-    readme = (project / "publishing/public-README.md").read_text().replace("__VERSION__", version)
-    (output / "README.md").write_text(readme)
     files = sorted(p for p in output.rglob("*") if p.is_file())
     (output / "checksums.sha256").write_text("".join(
         f"{digest(file)}  {file.relative_to(output).as_posix()}\n" for file in files))
