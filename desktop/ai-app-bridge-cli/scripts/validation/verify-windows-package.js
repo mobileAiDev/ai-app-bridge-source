@@ -111,7 +111,10 @@ async function main(directory, candidateTarball) {
     if (candidateTarball) {
       packageSource = path.join(out, 'expected-package');
       fs.mkdirSync(packageSource);
-      execFileSync('tar', ['-xzf', path.resolve(candidateTarball), '-C', packageSource, '--strip-components=1']);
+      execFileSync('tar', ['-xzf', '-', '--strip-components=1'], {
+        cwd: packageSource,
+        input: fs.readFileSync(path.resolve(candidateTarball)),
+      });
     }
     const packArguments = candidateTarball
       ? ['pack', '--dry-run', '--ignore-scripts', '--json']
