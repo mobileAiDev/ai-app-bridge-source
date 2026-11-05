@@ -29,6 +29,12 @@ def export_package(artifact_directory, output, url=None):
                     raise ValueError("Unexpected iOS binary archive path")
             package.extractall(output / "Artifacts")
         binary = 'path: "Artifacts/AiAppBridgeIOSRuntime.xcframework"'
+        runtime = output / "Artifacts/AiAppBridgeIOSRuntime.xcframework"
+        (output / "runtime-manifest.json").write_text(json.dumps({
+            "version": version, "archiveSha256": manifest["sha256"],
+            "files": {file.relative_to(runtime).as_posix(): hashlib.sha256(file.read_bytes()).hexdigest()
+                      for file in sorted(runtime.rglob("*")) if file.is_file()}
+        }, indent=2) + "\n")
     (output / "Package.swift").write_text(f'''// swift-tools-version: 5.9
 import PackageDescription
 let package = Package(

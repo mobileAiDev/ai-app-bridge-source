@@ -65,7 +65,11 @@ def main():
         shutil.copytree(sample / "android", app / "android",
                         ignore=shutil.ignore_patterns("build", ".gradle", "local.properties"))
         settings = app / "android/settings.gradle.kts"
-        settings.write_text(settings.read_text().split('include(":ai-app-bridge-android")')[0])
+        settings.write_text(settings.read_text().split('include(":ai-app-bridge-android")')[0]
+                            .replace('version "8.9.1"', 'version "9.1.0"')
+                            .replace('version "2.1.0"', 'version "2.4.0"'))
+        wrapper = app / "android/gradle/wrapper/gradle-wrapper.properties"
+        wrapper.write_text(wrapper.read_text().replace("gradle-8.13-all.zip", "gradle-9.3.1-all.zip"))
         build = app / "android/build.gradle.kts"
         build.write_text('''allprojects {
     repositories {
@@ -81,6 +85,8 @@ val newBuildDir = rootProject.layout.buildDirectory.dir("../../build").get()
 rootProject.layout.buildDirectory.value(newBuildDir)
 subprojects {
     layout.buildDirectory.value(newBuildDir.dir(project.name))
+}
+subprojects {
     evaluationDependsOn(":app")
 }
 tasks.register<Delete>("clean") { delete(rootProject.layout.buildDirectory) }

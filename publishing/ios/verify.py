@@ -14,6 +14,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--package", type=Path, required=True)
     parser.add_argument("--runtime", type=Path)
+    parser.add_argument("--git-tag", help="Resolve the public repository at an exact tag")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     package = args.package.resolve()
@@ -27,8 +28,17 @@ def main():
     contents = pbxproj.read_text()
     if 'relativePath = "../../ios/ai-app-bridge-ios";' not in contents:
         raise ValueError("Native sample package reference changed")
-    pbxproj.write_text(contents.replace('relativePath = "../../ios/ai-app-bridge-ios";',
-                                       'relativePath = "' + str(package) + '";'))
+    if args.git_tag:
+        contents = contents.replace("XCLocalSwiftPackageReference", "XCRemoteSwiftPackageReference")
+        contents = contents.replace('relativePath = "../../ios/ai-app-bridge-ios";',
+                                    'repositoryURL = "https://github.com/mobileAiDev/ai-app-bridge.git";\n'
+                                    '            requirement = { kind = exactVersion; version = "' + args.git_tag + '"; };')
+        contents = contents.replace('productName = AiAppBridgeIOS;',
+                                    'package = 000000000000000000000040;\n            productName = AiAppBridgeIOS;')
+    else:
+        contents = contents.replace('relativePath = "../../ios/ai-app-bridge-ios";',
+                                    'relativePath = "' + str(package) + '";')
+    pbxproj.write_text(contents)
     results = []
     for platform, destination, sdk in (("device", "iOS", "iphoneos"), ("simulator", "iOS Simulator", "iphonesimulator")):
         for configuration in ("Debug", "Release"):

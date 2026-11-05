@@ -1,3 +1,8 @@
+## 0.4.20-distribution.1
+
+- Coordinated distribution preview for the optional Flutter test executor.
+- Retain the Dart integration_test adapter and its existing execution contract.
+
 ## 0.4.19
 
 - Coordinated release with automatic Host client setup. SDK behavior is unchanged.

@@ -1,3 +1,9 @@
+## 0.4.20-distribution.1
+
+- Distribution preview with a precompiled iOS XCFramework and Android Maven artifacts.
+- Keep Dart integration and native plugin registration in the package.
+- Preserve Debug activation and opt-in Android Profile behavior.
+
 ## 0.4.19
 
 - Coordinated release with automatic Host client setup. SDK behavior is unchanged.

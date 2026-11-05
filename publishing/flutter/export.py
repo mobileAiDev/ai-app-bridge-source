@@ -17,10 +17,19 @@ def main():
     args = parser.parse_args()
     project = Path(__file__).resolve().parents[2]
     output = args.output.resolve()
-    output.mkdir(parents=True, exist_ok=False)
     runtime = args.ios_package.resolve() / "Artifacts/AiAppBridgeIOSRuntime.xcframework"
     if not runtime.is_dir():
         raise ValueError("The verified local iOS package must contain its XCFramework")
+    runtime_manifest = json.loads((args.ios_package / "runtime-manifest.json").read_text())
+    actual_files = {file.relative_to(runtime).as_posix(): hashlib.sha256(file.read_bytes()).hexdigest()
+                    for file in runtime.rglob("*") if file.is_file()}
+    if actual_files != runtime_manifest["files"]:
+        raise ValueError("The iOS runtime differs from its verified export")
+    for name in ("ai_app_bridge_flutter", "ai_app_bridge_test"):
+        version = re.search(r"^version: (.+)$", (project / "flutter" / name / "pubspec.yaml").read_text(), re.MULTILINE).group(1)
+        if version != runtime_manifest["version"]:
+            raise ValueError("Flutter and iOS runtime versions must match")
+    output.mkdir(parents=True, exist_ok=False)
     results = []
     for name in ("ai_app_bridge_flutter", "ai_app_bridge_test"):
         source = project / "flutter" / name
