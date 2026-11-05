@@ -5,6 +5,9 @@ const { parseXmlAttributes } = require('./xml-attributes');
 // Coverage describes the material supplied by the provider. It is independent
 // of Host summary/output budgets and never changes action admission.
 function observationCoverage(provider, rawTree) {
+  // Compact Host trees already distinguish provider coverage from projection.
+  // An untruncated projection cannot promote an unreported source to complete.
+  if (['complete', 'partial', 'unknown'].includes(rawTree?.coverage?.source?.status)) return { ...rawTree.coverage.source };
   let source = rawTree;
   let scope = 'provider-tree';
   if (provider === 'native') {

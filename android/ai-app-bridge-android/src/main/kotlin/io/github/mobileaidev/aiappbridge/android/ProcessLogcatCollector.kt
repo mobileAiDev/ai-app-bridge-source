@@ -6,6 +6,7 @@ import android.content.Context
 import android.os.Build
 import android.util.Log
 import java.io.BufferedReader
+import java.io.IOException
 import java.util.UUID
 
 internal interface LogcatLineSource : AutoCloseable {
@@ -18,6 +19,7 @@ internal class ProcessLogcatSource(
     private val reader: BufferedReader = process.inputStream.bufferedReader()
     private val marker = UUID.randomUUID().toString()
     private var started = false
+    private var diagnostic: String? = null
 
     init { Log.i(LOGCAT_BOUNDARY_TAG, marker) }
 
@@ -26,8 +28,11 @@ internal class ProcessLogcatSource(
         // exact marker, so previous runtimes cannot refill the writer or acquire a new epoch.
         // This boundary also works on API 19, whose logcat has no timestamp-follow option.
         while (!started) {
-            val line = reader.readLine() ?: return null
+            val line = reader.readLine() ?: throw IOException(
+                "logcat ended before the capture boundary${diagnostic?.let { ": $it" } ?: ""}",
+            )
             val parsed = LogcatLineParser.parse(line)
+            if (!parsed.parsed && !line.startsWith("---------")) diagnostic = line.take(512)
             started = parsed.processId == android.os.Process.myPid() &&
                 parsed.tag == LOGCAT_BOUNDARY_TAG && parsed.message == marker
         }
@@ -50,16 +55,24 @@ internal class ProcessLogcatCollector(
     private var stopped = true
     private var thread: Thread? = null
     private var source: LogcatLineSource? = null
+    private var access: String? = null
+    private var linesRead = 0L
+    private var lastError: String? = null
 
-    fun start() {
+    fun start(access: String = "app-uid", restart: Boolean = false) {
         synchronized(lock) {
-            if (!stopped) {
+            if (!stopped && this.access == access && !restart) {
                 return
             }
+            stop()
+            this.access = access
+            linesRead = 0
+            lastError = null
             stopped = false
             val opened = try {
                 openSource()
-            } catch (_: Throwable) {
+            } catch (error: Throwable) {
+                lastError = error.message ?: error.javaClass.name
                 stopped = true
                 return
             }
@@ -67,14 +80,23 @@ internal class ProcessLogcatCollector(
             thread = Thread(
                 {
                     try {
-                        while (!stopped) {
+                        while (synchronized(lock) { source === opened && !stopped }) {
                             val line = opened.readLine() ?: break
-                            persist(LogcatLineParser.parse(line))
+                            synchronized(lock) {
+                                if (source === opened && !stopped) {
+                                    persist(LogcatLineParser.parse(line))
+                                    linesRead++
+                                }
+                            }
                         }
-                    } catch (_: Throwable) {
+                    } catch (error: Throwable) {
+                        synchronized(lock) {
+                            if (source === opened) lastError = error.message ?: error.javaClass.name
+                        }
                     } finally {
                         synchronized(lock) {
                             if (source === opened) {
+                                if (lastError == null) lastError = "logcat_stream_closed"
                                 stopped = true
                                 source = null
                                 thread = null
@@ -97,13 +119,19 @@ internal class ProcessLogcatCollector(
     fun stop() {
         synchronized(lock) {
             stopped = true
-            try {
-                source?.close()
-            } catch (_: Throwable) {
-            }
+            val previous = source
             source = null
             thread = null
+            try {
+                previous?.close()
+            } catch (_: Throwable) {
+            }
         }
+    }
+
+    fun status(): org.json.JSONObject = synchronized(lock) {
+        org.json.JSONObject().put("running", !stopped).put("requestedAccess", access ?: org.json.JSONObject.NULL)
+            .put("linesRead", linesRead).put("lastError", lastError ?: org.json.JSONObject.NULL)
     }
 }
 

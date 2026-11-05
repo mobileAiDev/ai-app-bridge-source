@@ -19,6 +19,10 @@ Script 恢复可用 `resume {waitMs:60000}`，回答问题可用 `decide {...,wa
 反复观察同一页面时，可首轮用 `extract:{mode:"delta"}`，后续传 `base:上一轮control.source.ref`。`aab.response-delta/v1` 首轮 `mode:full` 给完整 `data`，后续 `mode:patch` 给针对前一份重建 data 的 RFC 6902 operations；检查 baseSha256/sha256。data 若为 `aab.response-columns/v1`，按各 table 的 rowCount、constants 和按字段路径索引的 columns 还原每行；保留展开前的 data 供下轮 patch 使用。新节点引用、状态和覆盖信息都保留，仍执行新观察。基线失效或差量不划算会给新完整基线，不阻断动作；不要把元数据变化或空 patch 等同于全 App 没变化。Script 内部直接处理普通 ctx.call 结果，无需差量。详见 `docs/RESPONSE_EXTRACTION.md`。
 
 提取脚本只使用 `ctx.inputs = {kind, response, execution, control}`，返回严格 JSON；没有 `ctx.call`。保留实际断言需要的来源身份、时间和状态，不能将选出的几条成功记录当作完整覆盖。完整示例见 `docs/RESPONSE_EXTRACTION.md`。
+可读页面用 `extract:{mode:"ui"}`：`aab.ui/v1` 保留控件文本、值、状态、上下文及当前定位信息，原响应仍按 `control.source.ref` 保存（以 persisted 为准）。它是语义投影，不替代完整原始数据。后续 base 指向**已收到视图**的 source.ref；同一完整 Web 页面用 added/updated/removed 表达变化。removed 只表示不在当前视图，不代表业务删除。换页、换范围、覆盖不足、基线失效或 UIA 等身份不适合跨快照匹配时，明确返回 full 及原因；显示 ID 不能当成点击协议。详见 `docs/RESPONSE_EXTRACTION.md`。
+
+`web-steps` / `android-uia-steps` 的 `present` 只准备给 Agent 的视图；`read`/`wait` 保留全量观察且不更新交付基线。收到答复后才 acknowledge 对应视图；交付不确定时 resetView。常驻 `javascript-repl` 可以跨轮保留原始对象再按需检查字段，进程退出后不恢复变量或重放代码，详见 `docs/SCRIPT_AUTHORING.md`。
+
 ## 验证与证据
 
 按用户要求的结果选取本轮证据；动作回执、UI 变化、业务结果和证据覆盖分别判断，证据不足保留为 inconclusive。

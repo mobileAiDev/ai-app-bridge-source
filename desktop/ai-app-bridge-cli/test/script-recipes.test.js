@@ -118,7 +118,7 @@ test('launch-and-wait launches once and leaves condition polling to the read com
 
 test('recipe discovery refers to shipped editable sources and valid Script requests', () => {
   const advertised = require('../bin/command-discovery').capabilities({ command: 'script', operation: 'start' }).catalog.recipes;
-  assert.equal(advertised.length, 3); assert.deepEqual(advertised, catalog());
+  assert.equal(advertised.length, 5); assert.deepEqual(advertised, catalog());
   const files = require('../package.json').files; assert.ok(files.includes('recipes'));
   for (const recipe of advertised) {
     assert.equal(fs.existsSync(recipe.sourcePath), true);

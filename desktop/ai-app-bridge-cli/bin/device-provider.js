@@ -228,9 +228,11 @@ async function runCommand(command, options, ctx) {
     case 'permission-state':
       return require('./android-permissions').readPermissionState(options);
     case 'permission-grant':
-      return require('./android-permissions').changePermission(options, 'grant');
+      return require('./android-permissions').changePermission(options, 'grant', undefined,
+        state => bridgePost(ctx, '/v1/logcat/refresh', { operation: 'refresh', uid: state.uid, granted: state.granted }));
     case 'permission-revoke':
-      return require('./android-permissions').changePermission(options, 'revoke');
+      return require('./android-permissions').changePermission(options, 'revoke', undefined,
+        state => bridgePost(ctx, '/v1/logcat/refresh', { operation: 'refresh', uid: state.uid, granted: state.granted }));
     case 'appops-set':
       return appopsSet(ctx, requiredString(options.op, 'op'), requiredString(options.mode, 'mode'));
     case 'tap-uia-text':
@@ -1738,6 +1740,7 @@ function compactUiaNode(attrs, depth, sequence) {
     ...(['true', 'false'].includes(attrs.focused) ? { focused: attrs.focused === 'true' } : {}),
     ...(['true', 'false'].includes(attrs.selected) ? { selected: attrs.selected === 'true' } : {}),
     scrollable: attrs.scrollable === 'true',
+    ...(['true', 'false'].includes(attrs.checkable) ? { checkable: attrs.checkable === 'true' } : {}),
     checked: attrs.checked === 'true',
     bounds: compactBounds(parseUiaBounds(attrs.bounds)),
   };

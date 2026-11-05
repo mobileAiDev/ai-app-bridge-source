@@ -92,6 +92,37 @@ Retention/8 MiB source limits still apply; explicit `outFile` is available for
 large binary ADB output. These views are deterministic and do not infer business
 relevance or reduce device collection time.
 
+## Readable UI views and semantic diffs
+
+Use `extract:{"mode":"ui"}` on tree/DOM commands or Intent observations. This is
+an explicit semantic projection, separate from lossless `auto`/`delta`. Script
+return values are arbitrary JSON and are not implicitly recognized as UI.
+
+`aab.ui/v1` full views contain `provider`, `context`, `coverage`, `truncated` and
+`nodes`. Nodes retain text, values, states, context and available current target
+bindings. `nN` IDs are display IDs, never a new click protocol. Use provider
+`targetRef`/selectors; Web `target.element` combines with `context.page`'s pageRef
+fields for `expectedTarget`. The original command response remains at
+`control.source.ref` when `persisted:true`; it is the captured source, not a claim
+that the device supplied a complete tree. `extraction.partial:true` describes the
+projection; `coverage.source` and `coverage.projection` describe its coverage.
+
+For the next observation pass `extract:{"mode":"ui","base":PREVIOUS_SOURCE_REF}`.
+Use a view you actually received as the base. No implicit process-global baseline
+exists. On the same complete Web document/scope, `mode:"diff"` contains whole
+`added`/`updated` nodes and `removed` IDs (removed from this view, not necessarily
+deleted from the App). Apply removals, replace updated nodes, append added nodes,
+then apply `order` if supplied. Metadata is the current view; checksums cover
+`{provider,context,coverage,truncated,nodes}`. Retain that rebuilt view for the
+next diff. Current bindings and changed state are never suppressed.
+
+Missing/expired/incompatible bases, navigation/runtime/scope changes, incomplete
+coverage, unavailable cross-snapshot identity or an uneconomical diff explicitly
+return `mode:"full"` with a `reason`. UIA currently returns full semantic views
+because its references change per snapshot. Lossless generic `delta` remains
+available. Output budgets never return a half diff; use the saved source to
+change extraction or the budget. Extraction failure cannot replay the command.
+
 ## Repeated observations without repeating the whole response
 
 Use `extract:{"mode":"delta"}` on the first observation. Keep its

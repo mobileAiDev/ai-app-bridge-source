@@ -27,6 +27,11 @@ function semanticNode({
   elementId,
   elementType,
   targetRef,
+  value,
+  focused,
+  placeholder,
+  packageName,
+  target,
 }) {
   return {
     nodeId: String(nodeId),
@@ -55,6 +60,11 @@ function semanticNode({
     ...(typeof elementId === 'string' ? { elementId } : {}),
     ...(typeof elementType === 'string' ? { elementType } : {}),
     ...(targetRef === undefined ? {} : { targetRef }),
+    ...(value === undefined ? {} : { value }),
+    ...(typeof focused === 'boolean' ? { focused } : {}),
+    ...(typeof placeholder === 'string' ? { placeholder } : {}),
+    ...(typeof packageName === 'string' ? { packageName } : {}),
+    ...(target === undefined ? {} : { target }),
   };
 }
 

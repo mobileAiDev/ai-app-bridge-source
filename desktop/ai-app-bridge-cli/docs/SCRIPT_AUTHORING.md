@@ -33,6 +33,63 @@ with `ctx.askAgent` when new judgment is needed; return the result when done.
 You do not need to discover the entire App before using Script. See
 [Web first use](#web-first-use) below.
 
+## Resident JavaScript cells
+
+When the next piece of code depends on an Agent observation, discover
+`run({command:"script",arguments:{operation:"recipes",name:"javascript-repl"}})`.
+Use its returned `start` with the actual `script.target` and an appropriate
+`script.policy.timeoutMs` for the **whole session**, including time waiting for
+the Agent. Keep `restartPolicy:"none"`. This ordinary Script keeps a Node REPL
+alive; it does not add a tool or change one-shot Script execution.
+
+The start reply waits at `control.pendingQuestion`. Continue with:
+
+```javascript
+run({command:"script", arguments:{operation:"decide",
+  operationId: reply.control.operationId,
+  requestId: reply.control.pendingQuestion.requestId,
+  revision: reply.control.pendingQuestion.revision,
+  decision:{action:"eval", source:"var page = await ctx.call('web-dom', {}); if (!page.ok) throw new Error(page.error); page.result;"},
+  waitMs:60000}})
+```
+
+The next question's `request.lastCell` contains the result/error and bounded
+console output. Variables, imported helpers and functions persist; top-level
+`await` uses Node's REPL semantics (including its const/await scoping limitation).
+Use expressions as cell results, not a top-level `return`. JSON outputs up to
+16 KiB are structured; larger/non-JSON values have an explicitly partial display.
+Keep the original value in a variable to inspect chosen fields next.
+
+`{action:"reset"}` clears bindings only; `{action:"close"}` ends and persists the
+Script result. Script `status`/`wait` reattach; `cancel` interrupts even a CPU-bound
+cell. Each `decide` is tied to its original request ID/revision; a wait timeout
+continues the same operation, not another eval. A cell error does not undo prior
+calls. Drain/await work before the next cell; do not leave background timers doing
+device work. Session timeout, cancellation or process loss discards bindings;
+there is no cell replay or heap restoration. Source is trusted local code, not
+a sandbox. Cell decisions/progress use existing bounded Script history; full
+inner-call payloads require `recordingDir`, as with other Scripts.
+
+## Readable views inside code
+
+`web-steps` and `android-uia-steps` keep complete reads in code. `present(page)`
+prepares a semantic view only when useful for a returned result or Agent question:
+
+```javascript
+const delivery = web.present(page);
+const answer = await ctx.askAgent({question:"Choose the next observed control", view:delivery.view});
+delivery.acknowledge(); // The consumer received this view; it can now be a diff base.
+```
+
+`read`/`wait` never advance the presentation baseline. Discard unreceived views,
+and call `resetView()` after uncertain delivery. UIA currently presents a full
+current view each time; its fresh `targetRef` remains bound to the snapshot.
+The Android helper exposes `read`, `one`, `bind`, `tap`, `wait` and `present`.
+Choose `one(page, predicate)` from actual observed fields, then
+`await uia.tap(page, node)`; ambiguity/unknown action outcomes are returned for
+inspection rather than automatically retried. These helpers are JavaScript;
+Python continues to use ordinary `ctx.call`/`ctx.ask_agent`.
+
 ## Web first use
 
 With an already connected Web session, call

@@ -174,7 +174,8 @@ test('actual MCP tools/list exposes nullable optional extract without starting a
     const schema = tools.find(tool => tool.name === 'run').inputSchema;
     assert.deepEqual(schema.required, ['command']);
     assert.equal(schema.properties.extract.oneOf[0].type, 'null');
-    assert.match(schema.properties.extract.description, /do not repeat the action/);
+    assert(schema.properties.extract.oneOf.some(branch => branch.properties?.mode?.const === 'ui'));
+    assert(schema.properties.extract.oneOf.some(branch => branch.properties?.mode?.const === 'delta'));
     const result = await client.request('tools/call', { name: 'run', arguments: { command: 'status' } });
     const reply = JSON.parse(result.result.content[0].text);
     assert.equal(result.result.isError, true);

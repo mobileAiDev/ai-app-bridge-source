@@ -40,11 +40,12 @@ MCP 只有 `capabilities` 和 `run`。按需查询 `capabilities({command:"scrip
 - **Script**：`run.command:"script"`，start 的 `script` 包含 `schemaVersion:"aab.code-script/v1"`、`language`、`target`、`source/sourcePath` 二选一；可带 `waitMs:60000`。默认可调用全部注册命令，包括 `adb-exec`；源码是 trusted-local-code，不是 OS 沙箱。
 - **目标**：Intent 在 `arguments.target`，Script 在 `arguments.script.target`。Android 带 `platform:"android",serial`，App 任务再带 `packageName`；iOS/Web 按当前合同填写真实设备、会话和目标身份。
 
-首次编写或需要完整 start/decide/wait 示例时，读 [执行与恢复](references/workflow-lifecycle.md) 及发布包 `docs/SCRIPT_AUTHORING.md`。已有配方可用 `run({command:"script",arguments:{operation:"recipes"}})`，已连接 Web 可选 `name:"web-steps"`。
+需要 start/decide/wait 示例时，读 [执行与恢复](references/workflow-lifecycle.md) 及包内 `docs/SCRIPT_AUTHORING.md`。配方用 `script` 的 `operation:"recipes",name` 查询：`web-steps` / `android-uia-steps` 提供观察、绑定、等待；`javascript-repl` 跨轮保留变量与函数，用原操作的 `decide` 继续代码。
 
 ## 结果与继续
 
 - MCP/CLI 看 `execution` 判断执行，`value` 取数据，`control` 续跑；Script 内 `ctx.call` 则先检查 `ok`，再读 `result`。
+- 页面观察可用 `extract:{mode:"ui"}`；再传已收到视图的 `control.source.ref` 为 `base` 得可读 diff。覆盖或身份不足会明确返回当前完整视图；需完整原始数据用默认 auto / `extract:null`。详见 [结果与证据](references/results-and-evidence.md)。
 - `waitMs` 每次最多 60000；超时用原 `operationId` 继续等待，不重发动作。`waiting_for_agent` 读取 `control.pendingQuestion` 并提交 `decide`。回复已有 result 就直接使用，否则按 `resultRef` 读取。
 - MCP 过旧或断开可使用 **AI App Bridge CLI**。断开不取消任务；按原 ID 继续或 cancel。故障按需用 `doctor`，重启前核对当前任务和影响。
 - 提取/输出问题不等于动作失败；用已保存的 `control.source.ref` 重读。控件引用过期先观察，结果未知保留未知；业务成功按实际证据判断。使用 freeze 后先 thaw 再继续或交付。

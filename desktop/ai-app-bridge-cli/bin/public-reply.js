@@ -153,6 +153,8 @@ function publicReply({ command, reply, stage, completed = false, args = {} }) {
     kind, value,
     ...(failureStage ? { failureStage } : {}),
   };
+  const scope = require('./shared-kernel/ui-view').observationScope(command, args);
+  if (scope) body.control.observationScope = scope;
   if (command === 'logcat') {
     const guidance = require('./shared-kernel/logcat-query').logcatGuidance(args, reply.value);
     if (guidance) body.control.guidance = guidance;
@@ -234,7 +236,7 @@ async function finishReply({ body, extract, output, frozen, getStore, sourceReas
     catch { return boundedReply(serializationFailure(body), limitBytes); }
   }
   let base, baseError;
-  if (comparing && extract.base) {
+  if ((comparing || extract?.mode === 'ui') && extract.base) {
     try { base = getStore?.().read(extract.base).snapshot; }
     catch (error) { baseError = error.code || 'response_read_failed'; }
   }
@@ -273,7 +275,10 @@ async function finishReply({ body, extract, output, frozen, getStore, sourceReas
     else if (frozen.bytes.length > MAX_SNAPSHOT_BYTES) result = { ok: false, error: 'extraction_input_too_large', maxBytes: MAX_SNAPSHOT_BYTES };
     else {
       const { kind, value: response, execution, control } = frozen.snapshot;
-      result = extract.mode === 'select' ? require('./extraction/overview').selectValue(response, extract)
+      if (extract.mode === 'ui') {
+        try { result = { ok: true, result: require('./shared-kernel/ui-view').uiView(frozen.snapshot, base, extract.base, baseError), partial: true }; }
+        catch (error) { result = { ok: false, error: error.message }; }
+      } else result = extract.mode === 'select' ? require('./extraction/overview').selectValue(response, extract)
         : await require('./extraction/runner').runExtraction(extract, { kind, response, execution, control });
     }
     const { ok, result: value, timings, ...details } = result;

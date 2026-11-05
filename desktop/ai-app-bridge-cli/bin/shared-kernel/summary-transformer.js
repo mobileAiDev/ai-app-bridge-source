@@ -30,8 +30,9 @@ function summarizeTree({
   const startedAtMs = now();
   const collected = [];
   let visited = 0;
-  let truncated = false;
-  let reason = null;
+  const priorProjection = rawTree?.coverage?.projection;
+  let truncated = priorProjection?.truncated === true;
+  let reason = truncated ? priorProjection.reason : null;
   let omittedHiddenNodes = 0;
   const page = provider === 'h5' && ([require('./ios-h5-target').schema, require('./android-h5-target').schema].includes(rawTree?.h5TargetSchema)
     || rawTree?.webTargetSchema === require('./web-dom-target').schema)
@@ -75,11 +76,13 @@ function summarizeTree({
     page,
     sourceCoverage,
     omittedHiddenNodes,
+    priorFiltered: priorProjection?.filtered === true,
     prioritizeVisibleControls: provider === 'native' && rawTree?.nativeTargetSchema === iosNative.schema,
   });
   truncated = truncated || nodes.truncated;
   reason = reason || nodes.reason;
   const coverage = { source: sourceCoverage, projection: { truncated, reason,
+    ...(priorProjection?.filtered ? { filtered: true } : {}),
     ...(omittedHiddenNodes ? { filtered: true, omittedHiddenNodes } : {}) } };
   if (sourceCoverage.status === 'partial') { truncated = true; reason = reason || 'source_incomplete'; }
 
@@ -112,11 +115,16 @@ function walkNative(tree, visit) {
       const rect = node.rect;
       const source = { id: node.elementId, elementId: node.elementId, className: node.type, elementType: node.type,
         text: node.value, label: node.label, accessibilityId: node.rawIdentifier,
+        ...(tree.runtimeBinding && tree.session ? { targetRef: iosNative.targetRef(tree, node) } : {}),
         enabled: node.isEnabled === '1', visible: node.isVisible === '1',
         editable: ['TextField', 'SecureTextField', 'TextView', 'SearchField'].includes(node.type),
         bounds: rect ? { left: rect.x, top: rect.y, right: rect.x + rect.width, bottom: rect.y + rect.height } : null };
       if (visit(source, sourceIndex++) === false) return;
     }
+    return;
+  }
+  if (tree?.source === 'bridge-tree' && tree.compact === true && Array.isArray(tree.nodes)) {
+    for (const [index, node] of tree.nodes.entries()) if (visit(node, index) === false) return;
     return;
   }
   const index = { i: 0 };
@@ -157,6 +165,7 @@ function walkUiaXml(xml, visit) {
   visitAndroidUiHierarchyTags(xml, ({ tag, tagName, closing, selfClosing }) => {
     if (closing) { ancestors.pop(); return; }
     const source = parseXmlAttributes(tag);
+    source.packageName = source.package;
     if (!source.class && tagName !== 'node') source.class = tagName;
     const reported = boolOrNull(source['visible-to-user'] ?? source.displayed);
     const hidden = ancestors.at(-1)?.hidden || reported === false;
@@ -244,7 +253,15 @@ function toSemanticNode(provider, source, sourceIndex, rawTreeId, screenshotId, 
     sourceIndex,
     rawTreeId,
     screenshotId,
-    targetRef: uiaSnapshot ? uia.nodeTargetRef(uiaSnapshot, source) : undefined,
+    targetRef: uiaSnapshot ? uia.nodeTargetRef(uiaSnapshot, source) : source.targetRef,
+    value: source.value,
+    focused: boolOrNull(source.focused),
+    placeholder: source.placeholder,
+    packageName: provider === 'uia' ? source.packageName : undefined,
+    ...(provider === 'h5' && typeof source.elementId === 'string' ? {
+      target: { element: Object.fromEntries(require('./web-dom-target').elementKeys.filter(key => source[key] !== undefined).map(key => [key, source[key]])) },
+    } : {}),
+    ...(provider === 'flutter' && typeof source.id === 'string' ? { target: { selector: { nodeId: source.id } } } : {}),
     role,
     text,
     label,
@@ -345,8 +362,8 @@ function boolOrNull(value) {
   return null;
 }
 
-function fitNodes(nodes, { provider, rawTreeId, screenshotId, visited, truncated, reason, maxBytes, activity, page, sourceCoverage, prioritizeVisibleControls, omittedHiddenNodes }) {
-  const visibility = omittedHiddenNodes ? { filtered: true, omittedHiddenNodes } : {};
+function fitNodes(nodes, { provider, rawTreeId, screenshotId, visited, truncated, reason, maxBytes, activity, page, sourceCoverage, prioritizeVisibleControls, omittedHiddenNodes, priorFiltered }) {
+  const visibility = { ...(priorFiltered || omittedHiddenNodes ? { filtered: true } : {}), ...(omittedHiddenNodes ? { omittedHiddenNodes } : {}) };
   const meta = { ok: true, provider, rawTreeId, screenshotId, visited, truncated: truncated || sourceCoverage.status === 'partial',
     reason: reason || (sourceCoverage.status === 'partial' ? 'source_incomplete' : null),
     coverage: { source: sourceCoverage, projection: { truncated, reason, ...visibility } },

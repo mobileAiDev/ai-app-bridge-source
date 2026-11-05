@@ -365,6 +365,7 @@ object AiAppBridge {
                         foregroundActivities.onLifecycle(activity, ActivityPhase.RESUMED)
                         flutterRuntimes.refreshSelection()
                         uiObserver?.onLifecycle(activity, "resumed")
+                        startAutomaticLogPersist(activity)
                     }
 
                     override fun onActivityPaused(activity: Activity) {
@@ -584,14 +585,24 @@ object AiAppBridge {
         return observationFactStoreLifecycle.snapshot().lifecycleState == SegmentedFactStoreState.CLOSED
     }
 
-    private fun startAutomaticLogPersist(context: Context) {
+    private fun readLogsGranted(context: Context): Boolean =
+        context.packageManager.checkPermission("android.permission.READ_LOGS", context.packageName) ==
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+
+    private fun startAutomaticLogPersist(context: Context, restart: Boolean = false) {
         try {
             if (isMainProcess(context.applicationContext)) {
-                processLogcatCollector.start()
+                processLogcatCollector.start(if (readLogsGranted(context)) "device" else "app-uid", restart)
             }
         } catch (_: Throwable) {
         }
     }
+
+    private fun logcatCaptureStatus(context: Context): JSONObject = processLogcatCollector.status()
+        .put("permission", "android.permission.READ_LOGS")
+        .put("permissionGranted", readLogsGranted(context))
+        .put("systemConsentMayBeRequired", Build.VERSION.SDK_INT >= 33 && readLogsGranted(context))
+        .put("deviceAccessVerified", JSONObject.NULL)
 
     private fun persistLogcatLine(line: CapturedLogLine) {
         val data = JSONObject()
@@ -1175,6 +1186,21 @@ object AiAppBridge {
                         request.method == "GET" && request.path == "/v1/status" -> {
                             writeJson(socket, 200, buildStatus())
                         }
+                        request.method == "POST" && request.path == "/v1/logcat/refresh" -> {
+                            val body = requestJson(request.body)
+                            if (body.opt("operation") != "refresh") {
+                                writeJson(socket, 400, JSONObject().put("ok", false).put("error", "invalid_logcat_operation"))
+                            } else if (body.opt("uid") != android.os.Process.myUid() ||
+                                body.opt("granted") != readLogsGranted(context)) {
+                                writeJson(socket, 409, JSONObject().put("ok", false).put("error", "logcat_permission_state_changed")
+                                    .put("packageName", context.packageName).put("uid", android.os.Process.myUid()))
+                            } else {
+                                startAutomaticLogPersist(context, restart = true)
+                                val capture = logcatCaptureStatus(context)
+                                writeJson(socket, 200, capture.put("ok", capture.getBoolean("running"))
+                                    .put("packageName", context.packageName).put("runtimeEpoch", runtimeEpoch))
+                            }
+                        }
                         request.method == "GET" && request.path == "/v1/view/tree" -> {
                             writeJson(socket, 200, buildViewTree())
                         }
@@ -1395,6 +1421,7 @@ object AiAppBridge {
                         .put("h5TargetSchema", AndroidH5Bridge.SCHEMA)
                         .put("h5Action", h5Actions.status() ?: JSONObject.NULL)
                         .put("originalCompletionQuery", true)
+                        .put("logcatControl", true)
                         .put("nativeAction", nativeActions.status() ?: JSONObject.NULL)
                         .put("flutterAction", flutterActions.status() ?: JSONObject.NULL)
                         .put("captureTargetKey", captureTargetKey())
@@ -1422,6 +1449,7 @@ object AiAppBridge {
                 )
                 .put("capture", captureCounts())
                 .put("capturePersistence", capturePersistenceStatus())
+                .put("logcatCapture", logcatCaptureStatus(context))
                 .put("uiObservation", runOnMainThread { ensureUiObserver().status() })
                 .put("flutter", JSONObject(observedFlutterSnapshot ?: if (includeFlutterTree) AiAppBridge.flutterSnapshot else AiAppBridge.flutterStatusSnapshot))
                 .put("updatedAtMs", System.currentTimeMillis())

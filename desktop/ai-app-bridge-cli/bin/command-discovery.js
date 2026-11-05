@@ -149,6 +149,10 @@ function shapeCommandDefinition(definition, includeOptions, filters = {}) {
     shaped.warning = 'Script source is trusted-local-code, not an OS sandbox.';
     if (!filters.operation || filters.operation === 'start') shaped.catalog = catalogPayload();
   }
+  if (require('./shared-kernel/ui-view').providers.has(definition.command) || definition.command === 'intent') {
+    shaped.presentation = { extract: { mode: 'ui' },
+      continuation: 'For a readable diff, add base: the control.source.ref of a view you received. Full current view when identities/coverage/base do not permit a diff. Omit extract for complete auto data.' };
+  }
   return shaped;
 }
 

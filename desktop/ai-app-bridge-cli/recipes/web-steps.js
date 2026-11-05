@@ -10,6 +10,8 @@
 // await web.wait(p => p.dom.bodyText.includes(ctx.inputs.successText));
 // Wait for the actual usable control/result; URL changes alone can precede it.
 function createWebSteps(ctx) {
+  const views = require('./ui-view').createUiView('web-dom');
+  const scopes = new WeakMap();
   const fail = (code, message, details) => Object.assign(new Error(message), { code, ...details });
   const route = page => {
     const { sessionId, runtimeEpoch, targetId } = page.pageRef;
@@ -20,7 +22,11 @@ function createWebSteps(ctx) {
     if (!reply.ok) throw fail('web_call_failed', `${command} failed${typeof reply.error === 'string' ? ` (${reply.error.slice(0, 128)})` : ''}; inspect error.reply and the original call record.`, { command, reply });
     return reply;
   }
-  const read = async (args = {}) => (await call('web-dom', args)).result;
+  const read = async (args = {}) => {
+    const page = (await call('web-dom', args)).result;
+    scopes.set(page, require('../bin/shared-kernel/ui-view').observationScope('web-dom', args));
+    return page;
+  };
   function one(page, predicate) {
     const candidates = page.dom.controls.filter(predicate);
     if (candidates.length !== 1) throw fail(candidates.length ? 'web_element_ambiguous' : 'web_element_not_found',
@@ -28,6 +34,7 @@ function createWebSteps(ctx) {
     return candidates[0];
   }
   function bind(page, control) {
+    if (!page.dom.controls.includes(control)) throw fail('web_bound_observation_required', 'Select the control from this page observation.');
     return { ...route(page), selector: { elementId: control.elementId },
       expectedTarget: { pageRef: page.pageRef, element: control } };
   }
@@ -49,7 +56,7 @@ function createWebSteps(ctx) {
       page = await read({ ...(page ? route(page) : {}), timeoutMs: Math.min(30000, remaining) });
     }
   }
-  return { read, one, bind, action, wait };
+  return { read, one, bind, action, wait, present: page => views.present(page, scopes.get(page)), resetView: views.reset };
 }
 
 // Running the installed recipe performs only a complete initial observation.

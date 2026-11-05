@@ -112,6 +112,66 @@ test('Android 7 explicitly granted permission with no flags suffix means zero pe
     { code: 'permission_state_unsupported' });
 });
 
+const readLogs = 'android.permission.READ_LOGS';
+const logParams = { ...params, permission: readLogs };
+function logPermissionDump(granted, extra = '') {
+  return packageDump.replace('    install permissions:', `    requested permissions:\n      ${readLogs}\n    install permissions:`)
+    .replace('      android.permission.INTERNET: granted=true',
+      `      android.permission.INTERNET: granted=true\n      ${readLogs}: granted=${granted}${extra}`);
+}
+
+test('READ_LOGS uses the declared development grant, including an explicit per-user override', () => {
+  const state = parsePermissionState(logPermissionDump(true), logParams);
+  assert.equal(state.granted, true); assert.equal(state.protection, 'development'); assert.equal(state.uid, 1010488);
+  assert.equal(parsePermissionState(logPermissionDump(true, `\n      ${readLogs}: granted=false, userId=10`), logParams).granted, false);
+  assert.equal(parsePermissionState(logPermissionDump(false), logParams).granted, false);
+  assert.throws(() => parsePermissionState(logPermissionDump(true).replace(`      ${readLogs}\n`, ''), logParams), { code: 'permission_not_requested' });
+  assert.throws(() => parsePermissionState(logPermissionDump(true, `\n      ${readLogs}: granted=false`), logParams), { code: 'permission_state_unsupported' });
+});
+
+test('an omitted READ_LOGS grant requires both the APK declaration and platform development definition', () => {
+  const dump = logPermissionDump(false).replace(`      ${readLogs}: granted=false\n`, '');
+  const definitions = `Permissions:\n  Permission [${readLogs}] (abcd):\n    sourcePackage=android\n    prot=signature|privileged|development\n`;
+  assert.throws(() => parsePermissionState(dump, logParams), { code: 'runtime_permission_not_found' });
+  assert.equal(parsePermissionState(dump, logParams, definitions).granted, false);
+  assert.throws(() => parsePermissionState(dump, logParams, definitions.replace('|development', '')), { code: 'permission_state_unsupported' });
+});
+
+test('READ_LOGS grants once, verifies the exact user and refreshes the SDK with that verified identity', async () => {
+  let grants = 0; let refreshes = 0;
+  const run = async (_file, argv) => {
+    if (argv.includes('grant')) { grants++; return { stdout: '' }; }
+    return { stdout: logPermissionDump(grants > 0) };
+  };
+  const result = await changePermission(logParams, 'grant', run, async state => {
+    refreshes++; assert.equal(state.uid, 1010488); assert.equal(state.granted, true);
+    return { ok: true, running: true, deviceAccessVerified: null };
+  });
+  assert.equal(grants, 1); assert.equal(refreshes, 1); assert.equal(result.verified, true);
+  assert.equal(result.logcatCapture.running, true); assert.equal(result.logcatCapture.deviceAccessVerified, null);
+});
+
+test('a disconnected SDK retains the verified READ_LOGS grant without replay or fabricated capture success', async () => {
+  let grants = 0;
+  const result = await changePermission(logParams, 'grant', async (_file, argv) => {
+    if (argv.includes('grant')) { grants++; return { stdout: '' }; }
+    return { stdout: logPermissionDump(grants > 0) };
+  }, async () => { throw Object.assign(new Error('SDK unavailable'), { code: 'bridge_endpoint_discovery_failed' }); });
+  assert.equal(grants, 1); assert.equal(result.granted, true); assert.equal(result.verified, true);
+  assert.equal(result.logcatCapture.ok, false); assert.equal(result.logcatCapture.error, 'bridge_endpoint_discovery_failed');
+});
+
+test('denied or unverified READ_LOGS grants never restart the SDK collector', async () => {
+  let refreshes = 0;
+  for (const deny of [false, true]) {
+    await assert.rejects(changePermission(logParams, 'grant', async (_file, argv) => {
+      if (deny && argv.includes('grant')) throw { code: 255, stderr: 'java.lang.SecurityException: OEM denied' };
+      return { stdout: logPermissionDump(false) };
+    }, async () => { refreshes++; }), { code: deny ? 'permission_change_denied' : 'permission_verification_failed' });
+  }
+  assert.equal(refreshes, 0);
+});
+
 test('Android 7 permission requester uses the matching focused and resumed Activity identities', () => {
   const legacy = activities().replace('topResumedActivity=', 'mFocusedActivity:')
     + '  mResumedActivity: ActivityRecord{abc u10 vendor.dialog/.Request t12}\n';

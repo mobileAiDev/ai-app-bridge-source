@@ -2124,13 +2124,29 @@ there is no ROM-name fallback. These Android contracts do not imply iOS parity.
 CLI/MCP capabilities and Script calls. All require `serial`, `packageName` and
 `permission`; optional `userId` selects an Android user, otherwise the actual
 current user is resolved and frozen. They read the runtime-permission section of
-that exact package/user, never a Host cache or SDK port. `grant`/`revoke` verify the
+that exact package/user (the install/development grant for `android.permission.READ_LOGS`),
+never a Host cache or SDK port. `grant`/`revoke` verify the
 result after one `pm` submission and retain the before state. Failure distinguishes
 missing runtime permission, unavailable query, rejected change and unverified
 result. OEM restrictions may reject the shell identity with `permission_change_denied`; the result includes the platform reason and the independent before/after states. No automatic root or UI fallback is attempted. Script requires `app.permissions` for these fixture mutations and
 `app.read` for queries. `permission-dialog` is a supervised operation and is not
 a synchronous Script primitive; fixed regression can replay known selectors with
 explicit state assertions, or request Agent help through `ctx.askAgent`.
+
+For SDK device-log capture, call `permission-grant` with
+`permission:"android.permission.READ_LOGS"` after installing and launching the updated SDK App.
+This submits the ADB grant, independently verifies it, then reconnects that SDK's logcat reader
+with the verified UID and permission state. The collector continues reading and persisting every
+readable line, including other processes, until its process exits; it also reconciles permission
+changes on App resume. The SDK cannot grant this restricted permission to itself.
+
+`verified` describes the PackageManager grant; `logcatCapture` is the separate reader result.
+An unavailable/old SDK leaves the verified grant intact and reports the refresh error, without
+replaying the grant. `status.logcatCapture` reports permission, running state, line count and the
+last reader error. Permission or process-start success alone does not prove device-wide coverage:
+Android 13+ can still require foreground system consent, so `deviceAccessVerified` remains null.
+Automatic logcat retains its existing FactStore partitions and is not silently added to `/v1/logs`.
+See [Android device-log access](https://source.android.com/docs/core/tests/debug/understanding-logging#device-logs).
 
 ### Android 安装超时后的显式取消
 

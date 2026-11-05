@@ -8,6 +8,7 @@ const execute = (file, args, { timeout, mutation, actionId, ...options }) => mut
   ? executeAndroidShell({ adb: file, serial: args[1], argv: args.slice(3), timeoutMs: timeout, actionId })
   : execFileBounded(file, args, { ...options, timeoutMs: timeout, encoding: 'utf8' });
 const REQUEST_PERMISSIONS = 'android.content.pm.action.REQUEST_PERMISSIONS';
+const READ_LOGS = 'android.permission.READ_LOGS';
 
 function requireTarget(args) {
   for (const field of ['packageName', 'permission']) {
@@ -48,6 +49,30 @@ function parsePermissionState(text, { packageName, permission, userId }, definit
   if (appId.length !== 1 || Number(appId[0][1]) >= 100000) throw new CommandError('permission_state_unsupported', 'Android package appId is unavailable or ambiguous.');
   const user = uniqueBlock(pkg.lines, line => line.startsWith(`User ${userId}:`), 'permission_user_not_found');
   if (!/\binstalled=true\b/.test(user.header)) throw new CommandError('permission_package_not_installed', 'The package is not installed for the requested Android user.');
+  if (permission === READ_LOGS) {
+    const requested = uniqueBlock(pkg.lines, line => line === 'requested permissions:', 'permission_not_requested');
+    if (!requested.lines.some(line => line.trim() === permission)) {
+      throw new CommandError('permission_not_requested', 'The installed APK does not declare READ_LOGS. Rebuild and install the updated SDK first.');
+    }
+    const install = uniqueBlock(pkg.lines, line => line === 'install permissions:', 'permission_state_unsupported');
+    const records = install.lines.filter(line => line.trim().startsWith(`${permission}:`)).map(line => {
+      const match = /^\s*[^:]+:\s+granted=(true|false)(?:,\s*userId=(\d+))?\s*$/.exec(line);
+      if (!match) throw new CommandError('permission_state_unsupported', 'Unrecognized READ_LOGS install-permission record.');
+      return { granted: match[1] === 'true', userId: match[2] === undefined ? null : Number(match[2]) };
+    });
+    const scoped = records.filter(record => record.userId === userId);
+    const applicable = scoped.length ? scoped : records.filter(record => record.userId === null);
+    if (!records.length) {
+      if (definitions === undefined) throw new CommandError('runtime_permission_not_found', 'READ_LOGS requires its platform development-permission definition.');
+      const definition = uniqueBlock(definitions.split(/\r?\n/), line => line.startsWith(`Permission [${permission}] (`), 'permission_state_unsupported');
+      const protection = definition.lines.flatMap(line => [...line.matchAll(/\bprot=([^\s]+)/g)]);
+      if (protection.length !== 1 || !protection[0][1].split('|').includes('development')) {
+        throw new CommandError('permission_state_unsupported', 'READ_LOGS is not reported as a development permission.');
+      }
+    } else if (applicable.length !== 1) throw new CommandError('permission_state_unsupported', 'READ_LOGS has no unambiguous grant record for this Android user.');
+    return { packageName, permission, userId, uid: userId * 100000 + Number(appId[0][1]),
+      granted: records.length ? applicable[0].granted : false, flags: [], protection: 'development' };
+  }
   const runtime = uniqueBlock(user.lines, line => line === 'runtime permissions:', 'runtime_permission_not_found');
   const matches = runtime.lines.filter(line => line.trim().startsWith(`${permission}:`));
   if (!matches.length && definitions !== undefined) {
@@ -106,7 +131,7 @@ async function readPermissionState(args, run = execute) {
   }
 }
 
-async function changePermission(args, action, run = execute) {
+async function changePermission(args, action, run = execute, refreshLogCapture) {
   if (!['grant', 'revoke'].includes(action)) throw new TypeError('Unknown permission mutation');
   const before = await readPermissionState(args, run);
   const target = { ...args, userId: before.userId };
@@ -127,7 +152,7 @@ async function changePermission(args, action, run = execute) {
     const unchanged = after && after.uid === before.uid && after.granted === before.granted && JSON.stringify(after.flags) === JSON.stringify(before.flags);
     const reason = response.split(/\r?\n/).find(line => line.includes('Exception:')) || response.trim().slice(0, 1024);
     throw new CommandError(denied ? 'permission_change_denied' : 'permission_change_failed',
-      denied ? 'Android does not authorize this ADB identity to change runtime permissions.' : 'Android rejected or did not acknowledge the permission change.', {
+      denied ? 'Android does not authorize this ADB identity to change this permission.' : 'Android rejected or did not acknowledge the permission change.', {
         details: { ...details, cause: failure.code || null, reason: reason.slice(0, 1024) || null }, dispatched: failure.code !== 'ENOENT',
         ambiguous: failure.code !== 'ENOENT' && !(denied && unchanged),
         ...executionFields(failure),
@@ -136,7 +161,15 @@ async function changePermission(args, action, run = execute) {
   if (!after || after.uid !== before.uid || after.granted !== (action === 'grant')) {
     throw new CommandError('permission_verification_failed', 'The permission change was submitted but its resulting state was not verified.', { details, ...executionFields(execution), dispatched: true, ambiguous: !after || after.uid !== before.uid });
   }
-  return { ...after, action, before, verified: true, dispatched: true, ambiguous: false, ...executionFields(execution) };
+  const result = { ...after, action, before, verified: true, dispatched: true, ambiguous: false, ...executionFields(execution) };
+  if (args.permission === READ_LOGS && refreshLogCapture) {
+    // Permission verification and SDK capture are separate outcomes. Never repeat pm grant
+    // because an old, stopped or disconnected SDK cannot refresh its logcat reader.
+    try { result.logcatCapture = await refreshLogCapture(after); }
+    catch (error) { result.logcatCapture = { ok: false, error: error.code || 'logcat_refresh_failed',
+      message: error.message, permissionChanged: true, ...executionFields(error) }; }
+  }
+  return result;
 }
 
 function activityIdentity(value) {

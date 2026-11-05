@@ -47,6 +47,10 @@ Omitted `extract` uses auto: complete results fit the budget directly or in a
 lossless compact representation; larger results include a partial preview and
 an original-response read request. Use explicit `null` for the original shape,
 or select/regex/JavaScript/Python for a known subset. CLI: `--extract null`.
+Readable tree/DOM/Intent observations use `extract:{mode:"ui"}`; pass the received
+`control.source.ref` as `base` for same-page Web diffs. For resident JavaScript
+variables/functions, discover Script `operation:"recipes",name:"javascript-repl"`.
+See [Script authoring](docs/SCRIPT_AUTHORING.md).
 The compact body is `{command, execution, control, extraction, delivery, kind,
 value?, failureStage?}`. Original execution facts and continuation controls stay
 separate from the extracted value. Default body budget: 96 KiB UTF-8; overflow
