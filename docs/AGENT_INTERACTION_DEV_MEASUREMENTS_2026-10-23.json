@@ -1,0 +1,305 @@
+{
+  "kind": "isolated-browser-mcp",
+  "node": "v26.3.0",
+  "bridgeVersion": "0.4.19",
+  "runsPerCase": 5,
+  "firstUseAgentMeasured": false,
+  "output": [
+    {
+      "mode": "auto",
+      "firstReplyBytes": 9008,
+      "samples": [
+        {
+          "calls": 1,
+          "responseBytes": 10103,
+          "ms": 13.208
+        },
+        {
+          "calls": 1,
+          "responseBytes": 10108,
+          "ms": 11.13
+        },
+        {
+          "calls": 1,
+          "responseBytes": 10108,
+          "ms": 10.854
+        },
+        {
+          "calls": 1,
+          "responseBytes": 10108,
+          "ms": 10.857
+        },
+        {
+          "calls": 1,
+          "responseBytes": 10109,
+          "ms": 11.194
+        }
+      ],
+      "responseBytes": {
+        "median": 10108,
+        "min": 10103,
+        "max": 10109
+      },
+      "ms": {
+        "median": 11.13,
+        "min": 10.854,
+        "max": 13.208
+      }
+    },
+    {
+      "mode": "delta",
+      "firstReplyBytes": 8460,
+      "samples": [
+        {
+          "calls": 1,
+          "responseBytes": 3609,
+          "ms": 13.555
+        },
+        {
+          "calls": 1,
+          "responseBytes": 3609,
+          "ms": 12.996
+        },
+        {
+          "calls": 1,
+          "responseBytes": 3609,
+          "ms": 12.82
+        },
+        {
+          "calls": 1,
+          "responseBytes": 3609,
+          "ms": 12.868
+        },
+        {
+          "calls": 1,
+          "responseBytes": 3609,
+          "ms": 11.48
+        }
+      ],
+      "responseBytes": {
+        "median": 3609,
+        "min": 3609,
+        "max": 3609
+      },
+      "ms": {
+        "median": 12.868,
+        "min": 11.48,
+        "max": 13.555
+      }
+    },
+    {
+      "mode": "ui",
+      "firstReplyBytes": 21501,
+      "samples": [
+        {
+          "calls": 1,
+          "responseBytes": 3128,
+          "ms": 12.808
+        },
+        {
+          "calls": 1,
+          "responseBytes": 3128,
+          "ms": 12.107
+        },
+        {
+          "calls": 1,
+          "responseBytes": 3128,
+          "ms": 11.215
+        },
+        {
+          "calls": 1,
+          "responseBytes": 3128,
+          "ms": 11.566
+        },
+        {
+          "calls": 1,
+          "responseBytes": 3128,
+          "ms": 11.704
+        }
+      ],
+      "responseBytes": {
+        "median": 3128,
+        "min": 3128,
+        "max": 3128
+      },
+      "ms": {
+        "median": 11.704,
+        "min": 11.215,
+        "max": 12.808
+      }
+    }
+  ],
+  "workflows": [
+    {
+      "mode": "direct-auto",
+      "samples": [
+        {
+          "calls": 5,
+          "responseBytes": 41424,
+          "ms": 153.667
+        },
+        {
+          "calls": 5,
+          "responseBytes": 41434,
+          "ms": 154.144
+        },
+        {
+          "calls": 5,
+          "responseBytes": 41439,
+          "ms": 144.064
+        },
+        {
+          "calls": 5,
+          "responseBytes": 41439,
+          "ms": 153.631
+        },
+        {
+          "calls": 5,
+          "responseBytes": 41439,
+          "ms": 142.18
+        }
+      ],
+      "ms": {
+        "median": 153.631,
+        "min": 142.18,
+        "max": 154.144
+      },
+      "responseBytes": {
+        "median": 41439,
+        "min": 41424,
+        "max": 41439
+      }
+    },
+    {
+      "mode": "one-shot-script",
+      "samples": [
+        {
+          "calls": 1,
+          "responseBytes": 1350,
+          "ms": 242.005
+        },
+        {
+          "calls": 1,
+          "responseBytes": 1350,
+          "ms": 239.541
+        },
+        {
+          "calls": 1,
+          "responseBytes": 1350,
+          "ms": 230.226
+        },
+        {
+          "calls": 1,
+          "responseBytes": 1350,
+          "ms": 234.487
+        },
+        {
+          "calls": 1,
+          "responseBytes": 1351,
+          "ms": 230.68
+        }
+      ],
+      "ms": {
+        "median": 234.487,
+        "min": 230.226,
+        "max": 242.005
+      },
+      "responseBytes": {
+        "median": 1350,
+        "min": 1350,
+        "max": 1351
+      }
+    },
+    {
+      "mode": "resident-repl",
+      "setup": {
+        "calls": 3,
+        "responseBytes": 14145,
+        "ms": 139.832
+      },
+      "samples": [
+        {
+          "calls": 1,
+          "responseBytes": 3440,
+          "ms": 132.761
+        },
+        {
+          "calls": 1,
+          "responseBytes": 3446,
+          "ms": 131.712
+        },
+        {
+          "calls": 1,
+          "responseBytes": 3446,
+          "ms": 135.553
+        },
+        {
+          "calls": 1,
+          "responseBytes": 3446,
+          "ms": 126.023
+        },
+        {
+          "calls": 1,
+          "responseBytes": 3446,
+          "ms": 132.312
+        }
+      ],
+      "ms": {
+        "median": 132.312,
+        "min": 126.023,
+        "max": 135.553
+      },
+      "responseBytes": {
+        "median": 3446,
+        "min": 3440,
+        "max": 3446
+      }
+    }
+  ],
+  "checks": [
+    "readable changes and removal from same complete Web view",
+    "filter/truncation, expired baseline and navigation resync without inferred removal",
+    "Intent readable initial observation and explicit-base diff retain live continuation revision",
+    "15 real form submissions, exactly one submit per attempt; reusable REPL function and persisted close result",
+    "MCP disconnect/reconnect retains resident bindings; duplicate decision never reexecutes a cell"
+  ],
+  "browser": "156.0.8078.48",
+  "ok": true,
+  "sourceBase": "be5bd1bf519f982c9c4df3f48a4022be1113226f",
+  "branch": "dev",
+  "published": false,
+  "validation": {
+    "functional": {
+      "passed": 1959,
+      "skipped": 23,
+      "failed": 0
+    },
+    "performance": {
+      "passed": 50,
+      "failed": 0
+    },
+    "skillCopiesValid": true,
+    "packageCoreInstallPassed": true,
+    "packageCoreInstallScope": "Core implementation before final compact-tree coverage fixes; final code covered by npm run check and browser run 06."
+  },
+  "harnessCorrections": [
+    {
+      "attempt": "01",
+      "reason": "Harness query used tag alone; corrected to css because the existing query contract requires an identity selector."
+    },
+    {
+      "attempt": "02",
+      "reason": "Harness assumed auto was plain JSON; added local decoding of existing lossless tables instead of a redundant raw read."
+    },
+    {
+      "attempt": "04",
+      "reason": "Harness treated requested Intent cancellation as success ok:true; corrected to the existing status:cancelled contract."
+    }
+  ],
+  "measurementContext": "Run 06 after repository test suites finished; deterministic local fixture, no model reasoning or first-use discovery measurement. REPL session setup and close excluded from per-cell timings; setup measured separately.",
+  "fileSha256": {
+    "desktop/ai-app-bridge-cli/bin/shared-kernel/ui-view.js": "4cfa5ea0032ce3f4ce646eab218375729ed88e40c298eb8870da96052a36679f",
+    "desktop/ai-app-bridge-cli/recipes/javascript-repl.js": "ba0c63dca6609527e2842ddbe6c4cf3f927411b456c3bf77ed5ff9701406dccc",
+    "desktop/ai-app-bridge-cli/scripts/validation/agent-interaction-browser.js": "88ded355a7d6f0ff4a2e281556ab88fac9ec9648c38d1990a21553e2831e92c3"
+  }
+}
